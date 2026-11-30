@@ -77,6 +77,7 @@ La imagen batch mas reciente se reporta publicada en ECR con la etiqueta
 cierre). El escaneo reportado para esa imagen es **1 MEDIUM, 0 HIGH y
 0 CRITICAL**. La imagen anterior `800931b` conserva el digest
 `sha256:8e0f4dfac71aeb1a8a6d9c565395354b2ed9c6b4869b744a7bd7c64eee9fba47`.
+Su escaneo terminó con **15 HIGH, 25 MEDIUM y 5 LOW**.
 Estos datos de ECR son reportados y no reproducibles desde el repositorio.
 
 La state machine desplegada se reporta con 34 estados y el comando de M3 con
@@ -1478,6 +1479,7 @@ temporadas y protección de M6. Queda pendiente:
   en `dev`, fijada por digest en la Task Definition revisión 3 (digest: ver
   informe de cierre). La imagen anterior `800931b` tiene el digest
   `sha256:8e0f4dfac71aeb1a8a6d9c565395354b2ed9c6b4869b744a7bd7c64eee9fba47`.
+  Su escaneo terminó con **15 HIGH, 25 MEDIUM y 5 LOW**.
   Una nueva imagen deberá construirse y publicarse después de integrar
   la corrección de procedencia incremental M4/M5. Cada publicación
   debe registrar su digest y resultado del escaneo de vulnerabilidades.

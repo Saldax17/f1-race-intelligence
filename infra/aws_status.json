@@ -35,7 +35,8 @@
         "image_digest": "ver informe de cierre",
         "previous_image": {
           "tag": "800931b",
-          "digest": "sha256:8e0f4dfac71aeb1a8a6d9c565395354b2ed9c6b4869b744a7bd7c64eee9fba47"
+          "digest": "sha256:8e0f4dfac71aeb1a8a6d9c565395354b2ed9c6b4869b744a7bd7c64eee9fba47",
+          "ecr_scan": "15 HIGH, 25 MEDIUM, 5 LOW"
         },
         "ecr_scan": "1 MEDIUM, 0 HIGH, 0 CRITICAL",
         "task_definition_revision": 3,
