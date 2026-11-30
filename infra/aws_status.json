@@ -30,6 +30,20 @@
     },
     "deployment": {
       "status": "DESPLEGADO PARCIALMENTE",
+      "closure_report": {
+        "image_tag": "15f67cc",
+        "image_digest": "ver informe de cierre",
+        "previous_image": {
+          "tag": "800931b",
+          "digest": "sha256:8e0f4dfac71aeb1a8a6d9c565395354b2ed9c6b4869b744a7bd7c64eee9fba47"
+        },
+        "ecr_scan": "1 MEDIUM, 0 HIGH, 0 CRITICAL",
+        "task_definition_revision": 3,
+        "state_machine_states": 34,
+        "m3_strict": true,
+        "pyarrow": "25.0.1 personalizado sin ZSTD; Snappy y gzip habilitados; lz4, brotli, bz2 y zstd fuera por diseño",
+        "provenance": "Reportado en el informe de cierre; no reproducible desde el repositorio"
+      },
       "evidence": [
         "infra/README.md (sección «Despliegue de la imagen 800931b (2026-11-22)»)",
         "infra/README.md (sección «Despliegue de la corrección de meeting_key (2026-11-21)»)"

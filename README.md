@@ -52,8 +52,8 @@ paso puede repetirse sin duplicar ni corromper resultados.
 
   El despliegue en `dev` está reportado y no es reproducible desde el
   repositorio: corresponde a la plantilla anterior a M7, con
-  `PipelineEnabled=false`, calendario `DISABLED` e imagen `800931b` en la
-  Task Definition revisión 2
+  imagen `15f67cc` en la Task Definition revisión 3 y la state machine
+  desplegada con 34 estados; el estado de AWS se mantiene como reportado.
   ([infra/aws_status.json](infra/aws_status.json),
   [infra/README.md](infra/README.md)).
 
@@ -71,6 +71,17 @@ paso puede repetirse sin duplicar ni corromper resultados.
   de `master` contiene recursos de M7 que no forman parte del stack desplegado.
   MLflow utiliza SQLite local, PyTorch entrena en CPU local (sin SageMaker)
   y el serving continúa siendo un prototipo local.
+
+La imagen batch mas reciente se reporta publicada en ECR con la etiqueta
+`15f67cc`; su digest no esta registrado en el repositorio (ver informe de
+cierre). El escaneo reportado para esa imagen es **1 MEDIUM, 0 HIGH y
+0 CRITICAL**. La imagen anterior `800931b` conserva el digest
+`sha256:8e0f4dfac71aeb1a8a6d9c565395354b2ed9c6b4869b744a7bd7c64eee9fba47`.
+Estos datos de ECR son reportados y no reproducibles desde el repositorio.
+
+La state machine desplegada se reporta con 34 estados y el comando de M3 con
+`--strict`. La imagen usa PyArrow 25.0.1 personalizado sin ZSTD; Snappy y gzip
+estan habilitados, mientras lz4, brotli, bz2 y zstd quedan fuera por diseno.
 
 ### Componentes y responsabilidades
 
@@ -1290,7 +1301,7 @@ docker run --rm -v "$PWD/data:/app/data" \
 > Imagen construida y probada en local con Docker Engine (WSL, `linux/amd64`):
 > `--help`, `pip check`, uid 10001, rutas de configuración inexistentes
 > (código 2), configuración AWS/S3 sin red, y `copy-raw` + M3→M5 de una sesión
-> sin red con `--memory 512m --cpus 0.5`. La publicación en ECR (imagen `800931b`) está
+> sin red con `--memory 512m --cpus 0.5`. La publicación en ECR (imagen `15f67cc`) está
 > **reportada y no es reproducible** desde el repositorio (ver
 > [infra/aws_status.json](infra/aws_status.json)).
 
@@ -1418,7 +1429,9 @@ lineal (`test_integral_flow`) como el flujo Deep Learning
   `requirements/dl-lock.txt`) en Ubuntu y Windows, comprueba el aislamiento del
   runtime base sin `mlflow` ni `torch` (`base-runtime`) y compara los hashes de
   M6 entre ambos. No ejecuta `cfn-lint` ni `sam validate`, no construye la
-  imagen y no despliega (sin CD).
+  imagen y no despliega (sin CD). El workflow está configurado en `master` y su
+  estado en verde se reporta en el informe de cierre; el repositorio no contiene
+  el estado del proveedor CI.
 
 ## 18. Licencia y uso de datos
 
@@ -1461,8 +1474,10 @@ temporadas y protección de M6. Queda pendiente:
   La corrección de procedencia M4/M5 está desarrollada en una rama
   separada y pendiente de integración y despliegue.
 
-- Imagen Docker en ECR: `800931b` está construida, publicada y desplegada
-  en `dev`, fijada por digest en la Task Definition revisión 2.
+- Imagen Docker en ECR: `15f67cc` está reportada como publicada y desplegada
+  en `dev`, fijada por digest en la Task Definition revisión 3 (digest: ver
+  informe de cierre). La imagen anterior `800931b` tiene el digest
+  `sha256:8e0f4dfac71aeb1a8a6d9c565395354b2ed9c6b4869b744a7bd7c64eee9fba47`.
   Una nueva imagen deberá construirse y publicarse después de integrar
   la corrección de procedencia incremental M4/M5. Cada publicación
   debe registrar su digest y resultado del escaneo de vulnerabilidades.
