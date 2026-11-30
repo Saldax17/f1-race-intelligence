@@ -42,6 +42,10 @@
         "task_definition_revision": 3,
         "state_machine_states": 34,
         "m3_strict": true,
+        "PipelineEnabled": false,
+        "calendar": "DISABLED",
+        "status_verified_at": "2026-11-30",
+        "verification_context": "Verificado tras la ventana de demo",
         "pyarrow": "25.0.1 personalizado sin ZSTD; Snappy y gzip habilitados; lz4, brotli, bz2 y zstd fuera por diseño",
         "provenance": "Reportado en el informe de cierre; no reproducible desde el repositorio"
       },

@@ -53,7 +53,8 @@ paso puede repetirse sin duplicar ni corromper resultados.
   El despliegue en `dev` está reportado y no es reproducible desde el
   repositorio: corresponde a la plantilla anterior a M7, con
   imagen `15f67cc` en la Task Definition revisión 3 y la state machine
-  desplegada con 34 estados; el estado de AWS se mantiene como reportado.
+  desplegada con 34 estados. Tras la ventana de demo, el 2026-11-30 se
+  verificó que `PipelineEnabled=false` y el calendario está `DISABLED`.
   ([infra/aws_status.json](infra/aws_status.json),
   [infra/README.md](infra/README.md)).
 
@@ -64,7 +65,8 @@ paso puede repetirse sin duplicar ni corromper resultados.
   generó correctamente el Parquet de consolidación. Sin embargo, M4 no
   pudo registrar su procedencia incremental debido a un defecto en la ruta
   de almacenamiento de su informe. Por ello M5 y M6 no se ejecutaron.
-  La corrección de procedencia M4/M5 está en desarrollo en una rama separada.
+  La corrección de procedencia M4/M5 está integrada en `master` (`f7bd906`,
+  merge `52e1147`); ya no está pendiente en una rama separada.
   Estas pruebas fueron manuales y no validan la orquestación de Step Functions.
 
   M7 y M8 no están desplegados como infraestructura en AWS: la plantilla
@@ -1472,16 +1474,17 @@ temporadas y protección de M6. Queda pendiente:
   La ejecución manual no valida la orquestación de Step Functions.
   Además, el ASL actual no bloquea M4–M6 ante un M3 `FAIL` y el planner
   todavía no permite limitar una ejecución a una sesión específica.
-  La corrección de procedencia M4/M5 está desarrollada en una rama
-  separada y pendiente de integración y despliegue.
+  La corrección de procedencia M4/M5 está integrada en `master` (`f7bd906`,
+  merge `52e1147`). La incorporación de esa corrección en la imagen publicada
+  `15f67cc` y cualquier necesidad de construir otra imagen quedan por verificar.
 
 - Imagen Docker en ECR: `15f67cc` está reportada como publicada y desplegada
   en `dev`, fijada por digest en la Task Definition revisión 3 (digest: ver
   informe de cierre). La imagen anterior `800931b` tiene el digest
   `sha256:8e0f4dfac71aeb1a8a6d9c565395354b2ed9c6b4869b744a7bd7c64eee9fba47`.
   Su escaneo terminó con **15 HIGH, 25 MEDIUM y 5 LOW**.
-  Una nueva imagen deberá construirse y publicarse después de integrar
-  la corrección de procedencia incremental M4/M5. Cada publicación
+  La necesidad de construir y publicar una nueva imagen por la corrección de
+  procedencia incremental M4/M5 queda por verificar. Cada publicación
   debe registrar su digest y resultado del escaneo de vulnerabilidades.
 
 - Una arquitectura AWS para M7 (MLflow remoto en lugar de SQLite local)
