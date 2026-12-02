@@ -345,6 +345,11 @@ class MLPSettings(BaseModel):
     min_delta: float = Field(default=1e-4, ge=0.0, allow_inf_nan=False)
     loss: Literal["huber", "mse"] = "huber"
     scale_target: bool = True
+    target_mode: Literal["absolute", "delta"] = "delta"
+    target_scaling: Literal["standard", "robust"] = "robust"
+    feature_mode: Literal["encoded", "relative"] = "relative"
+    input_clip: Optional[float] = Field(default=5.0, gt=0.0, allow_inf_nan=False)
+    max_train_lap_seconds: Optional[float] = Field(default=300.0, gt=0.0, allow_inf_nan=False)
     lr_scheduler: Literal["none", "reduce_on_plateau"] = "reduce_on_plateau"
     lr_scheduler_factor: float = Field(default=0.5, gt=0.0, lt=1.0, allow_inf_nan=False)
     lr_scheduler_patience: int = Field(default=5, ge=1)

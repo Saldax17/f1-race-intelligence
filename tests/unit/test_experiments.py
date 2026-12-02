@@ -422,7 +422,7 @@ def test_real_comparison_runs_four_configs_without_touching_the_registry(m6_run,
     assert all(payload["m6_provenance"]["m6_splits"][split]["sessions"] >= 1 for split in ("train", "validation", "test"))
     assert payload["registered_winner"] is None
     assert [cand["name"] for cand in payload["candidates"]] == [cand["name"] for cand in result.candidates]
-    assert set(payload["baselines"]["validation"]) == {"reference_mean", "linear_regression"}
+    assert set(payload["baselines"]["validation"]) == {"reference_mean", "linear_regression", "persistence"}
 
     markdown = md_path.read_text(encoding="utf-8")
     assert "session(s)" in markdown

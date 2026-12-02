@@ -35,6 +35,8 @@ PREPROCESSOR_ARTIFACT = "preprocessor.joblib"
 SCHEMA_ARTIFACT = "feature_schema.json"
 LINEAR_MODEL_TYPE = "linear_regression"
 MLP_MODEL_TYPE = "mlp"
+CURRENT_LAP_FEATURE = "lap_duration"
+PERSISTENCE_KEY = "persistence"
 SUPPORTED_MODEL_TYPES = (LINEAR_MODEL_TYPE, MLP_MODEL_TYPE)
 
 
@@ -66,6 +68,30 @@ class TrainingResult:
             "report_path": self.report_path,
             "source_commit": self.source_commit,
         }
+
+
+def numeric_scaling(preprocessor_path: Path) -> Dict[str, Tuple[float, float]]:
+    """``(mean, scale)`` M6 standardised every numeric column with; ``(0, 1)`` when it did not scale.
+
+    ``preprocessor_path`` must come from an M6 report whose hashes were verified.
+    """
+    import joblib
+
+    from f1_race_intelligence.modeling.preprocessing import NUMERIC_BLOCK
+
+    preprocessor = joblib.load(preprocessor_path)
+    for name, transformer, columns in preprocessor.transformers_:
+        if name != NUMERIC_BLOCK or not hasattr(transformer, "named_steps"):
+            continue
+        names = list(transformer.named_steps["impute"].get_feature_names_out(list(columns)))
+        scaler = transformer.named_steps.get("scale")
+        if scaler is None:
+            return {str(column): (0.0, 1.0) for column in names}
+        return {
+            str(column): (float(mean), float(scale))
+            for column, mean, scale in zip(names, scaler.mean_, scaler.scale_)
+        }
+    return {}
 
 
 def regression_metrics(y_true: Any, y_pred: Any) -> Dict[str, Any]:
@@ -203,6 +229,12 @@ class TrainingRunner:
         train_mask = np.isfinite(train_y)
         if not np.any(train_mask):
             raise ValueError("M6 train split contains no finite targets")
+        scaling = (
+            numeric_scaling(artifacts[(None, PREPROCESSOR_ARTIFACT)])
+            if CURRENT_LAP_FEATURE in feature_names
+            else {}
+        )
+        lap_scaling = scaling.get(CURRENT_LAP_FEATURE)
         train_x = train_x.loc[train_mask].reset_index(drop=True)
         train_y = train_y[train_mask]
 
@@ -220,6 +252,7 @@ class TrainingRunner:
         final_learning_rate: Optional[float] = None
         if self._model_type == MLP_MODEL_TYPE:
             from f1_race_intelligence.modeling.dl import (
+                LapOffset,
                 MLPConfig,
                 compute_permutation_importance,
                 diagnose_generalization as _diagnose_generalization,
@@ -239,6 +272,11 @@ class TrainingRunner:
                 min_delta=mlp_settings.min_delta,
                 loss=mlp_settings.loss,
                 scale_target=mlp_settings.scale_target,
+                target_mode=mlp_settings.target_mode,
+                target_scaling=mlp_settings.target_scaling,
+                feature_mode=mlp_settings.feature_mode,
+                input_clip=mlp_settings.input_clip,
+                max_train_lap_seconds=mlp_settings.max_train_lap_seconds,
                 random_seed=seed,
                 lr_scheduler=mlp_settings.lr_scheduler,
                 lr_scheduler_factor=mlp_settings.lr_scheduler_factor,
@@ -253,6 +291,8 @@ class TrainingRunner:
                 val_y,
                 feature_names=feature_names,
                 config=mlp_config,
+                lap_offset=None if lap_scaling is None else LapOffset(CURRENT_LAP_FEATURE, *lap_scaling),
+                feature_scaling=scaling,
             )
             log_mlp_pyfunc_model = _log_mlp_pyfunc_model
             diagnose_generalization_fn = _diagnose_generalization
@@ -293,6 +333,12 @@ class TrainingRunner:
                 split_predictions["mlp"] = fitted_mlp.predict(features)
             split_predictions["linear_regression"] = linear.predict(features)
             split_predictions["reference_mean"] = reference.predict(features)
+            if lap_scaling is not None:
+                # Next lap = current lap (imputed with the train median when M6 had none).
+                mean, scale = lap_scaling
+                split_predictions[PERSISTENCE_KEY] = (
+                    features[CURRENT_LAP_FEATURE].to_numpy(dtype="float64") * scale + mean
+                )
             predictions[split] = split_predictions
             metrics[split] = {
                 model_name: regression_metrics(targets, predicted)
@@ -344,6 +390,11 @@ class TrainingRunner:
                 "min_delta": fitted_mlp.config.min_delta,
                 "loss": fitted_mlp.config.loss,
                 "scale_target": fitted_mlp.config.scale_target,
+                "target_mode": fitted_mlp.config.target_mode,
+                "target_scaling": fitted_mlp.config.target_scaling,
+                "feature_mode": fitted_mlp.config.feature_mode,
+                "input_clip": fitted_mlp.config.input_clip,
+                "max_train_lap_seconds": fitted_mlp.config.max_train_lap_seconds,
                 "random_seed": fitted_mlp.config.random_seed,
                 "lr_scheduler": fitted_mlp.config.lr_scheduler,
                 "lr_scheduler_factor": fitted_mlp.config.lr_scheduler_factor,
@@ -402,6 +453,13 @@ class TrainingRunner:
                         "mlp_min_delta": fitted_mlp.config.min_delta,
                         "mlp_loss": fitted_mlp.config.loss,
                         "mlp_scale_target": fitted_mlp.config.scale_target,
+                        "mlp_target_mode": fitted_mlp.config.target_mode,
+                        "mlp_target_scaling": fitted_mlp.config.target_scaling,
+                        "mlp_feature_mode": fitted_mlp.config.feature_mode,
+                        "mlp_input_clip": fitted_mlp.config.input_clip,
+                        "mlp_max_train_lap_seconds": fitted_mlp.config.max_train_lap_seconds,
+                        "mlp_train_rows": fitted_mlp.train_rows,
+                        "mlp_train_rows_dropped": fitted_mlp.train_rows_dropped,
                         "mlp_lr_scheduler": fitted_mlp.config.lr_scheduler,
                         "mlp_lr_scheduler_factor": fitted_mlp.config.lr_scheduler_factor,
                         "mlp_lr_scheduler_patience": fitted_mlp.config.lr_scheduler_patience,
@@ -554,6 +612,8 @@ class TrainingRunner:
                     "total_params": fitted_mlp.total_params,
                     "y_mean": fitted_mlp.y_mean,
                     "y_std": fitted_mlp.y_std,
+                    "train_rows": fitted_mlp.train_rows,
+                    "train_rows_dropped": fitted_mlp.train_rows_dropped,
                     "final_learning_rate": final_learning_rate,
                 }
                 report["generalization_diagnosis"] = generalization_diagnosis

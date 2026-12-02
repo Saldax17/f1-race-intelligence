@@ -9,6 +9,14 @@ MLflow → M8 contract:
 * the target is optionally standardised with statistics computed on the
   finite **training** targets only; validation is used for early stopping
   and never for scaling, and test is never seen here;
+* with ``target_mode="delta"`` the network learns the change from the current
+  lap; ``target_scaling="robust"`` uses the median and MAD, because a handful of
+  red-flag laps (up to 2 600 s) would otherwise set the target scale;
+  ``max_train_lap_seconds`` drops such laps from **training rows only** and
+  ``input_clip`` bounds the standardised inputs of the network;
+* with ``feature_mode="relative"`` the network sees lap times relative to the
+  current lap and no column that mostly identifies a driver, team or session
+  (:class:`RelativeFeatures`); callers still pass the encoded M6 matrix;
 * the inverse target transformation lives inside the model, so
   :meth:`FittedTabularMLP.predict` and the registered ``mlflow.pyfunc``
   model always return ``next_lap_time`` in seconds;
@@ -50,6 +58,9 @@ except ImportError:  # the M1-M6 runtime has no MLflow
 
 
 __all__ = [
+    "LapOffset",
+    "RelativeFeatures",
+    "RELATIVE_TIME_FEATURES",
     "MLPConfig",
     "MLPEpochMetrics",
     "FittedTabularMLP",
@@ -67,7 +78,11 @@ __all__ = [
 
 TORCH_INSTALL_HINT = 'python -m pip install -e ".[training,dl]"'
 CHECKPOINT_FILENAME = "mlp_checkpoint.pt"
-CHECKPOINT_FORMAT_VERSION = 1
+CHECKPOINT_FORMAT_VERSION = 3
+# Version 1 has no target offset and no input clip: it loads as an absolute-target model.
+# Versions 1 and 2 have no relative features: the network reads the encoded columns.
+SUPPORTED_CHECKPOINT_FORMAT_VERSIONS = (1, 2, 3)
+MAD_TO_STD = 1.4826  # makes the MAD comparable to a standard deviation
 MIN_TARGET_STD = 1e-8
 _EVAL_BATCH_SIZE = 8192
 _CHECKPOINT_KEYS = (
@@ -95,6 +110,158 @@ PERMUTATION_COLLINEARITY_NOTE = (
 
 
 @dataclass(frozen=True)
+class LapOffset:
+    """How to read the current lap time, in seconds, back from its encoded column."""
+
+    feature: str
+    mean: float = 0.0
+    scale: float = 1.0
+
+    def seconds(self, matrix: np.ndarray, feature_names: Sequence[str]) -> np.ndarray:
+        """Current lap time of every row of an encoded (unclipped) matrix."""
+        column = np.asarray(matrix[:, list(feature_names).index(self.feature)], dtype=np.float64)
+        return column * float(self.scale) + float(self.mean)
+
+
+# Lap-time columns, in seconds, by how they are expressed relative to the current lap.
+_SECTORS = ("duration_sector_1", "duration_sector_2", "duration_sector_3")
+_LAP_HISTORY = (
+    "lap_time_prev_1", "lap_time_roll_mean_3", "lap_time_roll_mean_5",
+    "lap_time_roll_min_3", "lap_time_roll_min_5", "lap_time_expanding_mean",
+)
+_LAP_DIFFERENCES = (
+    "lap_time_roll_std_3", "lap_time_roll_std_5", "lap_time_delta_1", "lap_time_vs_roll_mean_5",
+)
+RELATIVE_TIME_FEATURES = _SECTORS + _LAP_HISTORY + _LAP_DIFFERENCES
+# Columns that mostly tell which session, driver or team a row belongs to.
+_IDENTIFYING_FEATURES = frozenset({
+    "air_temperature", "track_temperature", "wind_speed", "humidity", "pressure",
+    "car_data_samples", "interval_samples", "n_gear_max",
+})
+_MISSING_PREFIX = "missingindicator_"
+_IDENTIFYING_PREFIXES = ("driver_acronym_", "team_name_", _MISSING_PREFIX)
+# A change of 2% of the lap becomes 1.0, close to the scale of the standardised columns.
+_RELATIVE_SCALE = 50.0
+_MIN_LAP_SECONDS = 1.0
+
+
+@dataclass(frozen=True)
+class RelativeFeatures:
+    """Network inputs that compare a lap with itself instead of with other circuits.
+
+    Built from the encoded matrix: lap history becomes a share of the current lap,
+    sectors become their (train-centred) share of the lap, identifying columns are
+    dropped and everything else passes through. A missing lap time gives 0, read
+    from M6's missing indicators so that an imputed median is never compared.
+    """
+
+    current_lap: LapOffset
+    scaling: Dict[str, Tuple[float, float]]
+    sector_shares: Dict[str, Tuple[float, float]] = field(default_factory=dict)
+
+    @classmethod
+    def fit(
+        cls,
+        matrix: np.ndarray,
+        feature_names: Sequence[str],
+        current_lap: LapOffset,
+        scaling: Mapping[str, Tuple[float, float]],
+    ) -> "RelativeFeatures":
+        """Learn the typical sector shares from encoded **training** rows."""
+        names = list(feature_names)
+        needed = [name for name in RELATIVE_TIME_FEATURES if name in names]
+        missing = [name for name in needed if name not in scaling]
+        if missing:
+            raise ValueError(f"relative features need the scaling of {missing}")
+        fitted = cls(current_lap, {name: (float(scaling[name][0]), float(scaling[name][1])) for name in needed})
+        shares: Dict[str, Tuple[float, float]] = {}
+        lap = fitted._lap_seconds(matrix, names)
+        lap_known = ~fitted._is_missing(matrix, names, current_lap.feature)
+        for name in _SECTORS:
+            if name not in names:
+                continue
+            known = lap_known & ~fitted._is_missing(matrix, names, name)
+            share = (fitted._seconds(matrix, names, name) / lap)[known]
+            if not len(share):
+                shares[name] = (0.0, 1.0)
+                continue
+            low, middle, high = (float(value) for value in np.percentile(share, [25, 50, 75]))
+            shares[name] = (middle, high - low if high - low > 1e-6 else 1.0)
+        return cls(current_lap, fitted.scaling, shares)
+
+    def output_names(self, feature_names: Sequence[str]) -> Tuple[str, ...]:
+        """Names of the columns :meth:`transform` returns, in order."""
+        kept = self._kept(feature_names)
+        return tuple(kept) + tuple(f"relative_{name}" for name in RELATIVE_TIME_FEATURES if name in feature_names)
+
+    def transform(self, matrix: np.ndarray, feature_names: Sequence[str]) -> np.ndarray:
+        names = list(feature_names)
+        lap = self._lap_seconds(matrix, names)
+        lap_missing = self._is_missing(matrix, names, self.current_lap.feature)
+        columns = [np.asarray(matrix[:, [names.index(name) for name in self._kept(names)]], dtype=np.float64)]
+        for name in RELATIVE_TIME_FEATURES:
+            if name not in names:
+                continue
+            seconds = self._seconds(matrix, names, name)
+            missing = self._is_missing(matrix, names, name)
+            if name in _SECTORS:
+                center, spread = self.sector_shares[name]
+                value = (seconds / lap - center) / spread
+                missing = missing | lap_missing
+            elif name in _LAP_HISTORY:
+                value = (lap - seconds) / lap * _RELATIVE_SCALE
+            else:
+                value = seconds / lap * _RELATIVE_SCALE
+            columns.append(np.where(missing, 0.0, value)[:, None])
+        return np.hstack(columns).astype(np.float32)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Plain Python values, for the checkpoint."""
+        return {
+            "current_lap": {
+                "feature": str(self.current_lap.feature),
+                "mean": float(self.current_lap.mean),
+                "scale": float(self.current_lap.scale),
+            },
+            "scaling": {name: [float(mean), float(scale)] for name, (mean, scale) in self.scaling.items()},
+            "sector_shares": {name: [float(a), float(b)] for name, (a, b) in self.sector_shares.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "RelativeFeatures":
+        return cls(
+            LapOffset(**payload["current_lap"]),
+            {name: (pair[0], pair[1]) for name, pair in payload["scaling"].items()},
+            {name: (pair[0], pair[1]) for name, pair in payload["sector_shares"].items()},
+        )
+
+    def _kept(self, feature_names: Sequence[str]) -> List[str]:
+        return [
+            name
+            for name in feature_names
+            if name != self.current_lap.feature
+            and name not in RELATIVE_TIME_FEATURES
+            and name not in _IDENTIFYING_FEATURES
+            and not name.startswith(_IDENTIFYING_PREFIXES)
+        ]
+
+    def _lap_seconds(self, matrix: np.ndarray, names: Sequence[str]) -> np.ndarray:
+        return np.maximum(self.current_lap.seconds(matrix, names), _MIN_LAP_SECONDS)
+
+    def _seconds(self, matrix: np.ndarray, names: List[str], name: str) -> np.ndarray:
+        mean, scale = self.scaling[name]
+        return np.asarray(matrix[:, names.index(name)], dtype=np.float64) * scale + mean
+
+    @staticmethod
+    def _is_missing(matrix: np.ndarray, names: List[str], name: str) -> np.ndarray:
+        # The indicator is 0/1, or standardised by M6: above 0 means missing either way.
+        indicator = _MISSING_PREFIX + name
+        if indicator not in names:
+            return np.zeros(len(matrix), dtype=bool)
+        return np.asarray(matrix[:, names.index(indicator)]) > 0
+
+
+@dataclass(frozen=True)
 class MLPConfig:
     """Hyperparameters of the tabular MLP and its training loop."""
 
@@ -108,6 +275,11 @@ class MLPConfig:
     min_delta: float = 1e-4
     loss: Literal["huber", "mse"] = "huber"
     scale_target: bool = True
+    target_mode: Literal["absolute", "delta"] = "absolute"
+    target_scaling: Literal["standard", "robust"] = "standard"
+    feature_mode: Literal["encoded", "relative"] = "encoded"
+    input_clip: Optional[float] = None
+    max_train_lap_seconds: Optional[float] = None
     random_seed: int = 42
     lr_scheduler: Literal["none", "reduce_on_plateau"] = "reduce_on_plateau"
     lr_scheduler_factor: float = 0.5
@@ -142,6 +314,10 @@ class FittedTabularMLP:
     best_val_loss: Optional[float]
     total_params: int
     history: List[MLPEpochMetrics]
+    lap_offset: Optional[LapOffset] = None
+    relative_features: Optional[RelativeFeatures] = None
+    train_rows: Optional[int] = None
+    train_rows_dropped: int = 0
     _network: Any = field(default=None, init=False, repr=False, compare=False)
 
     def predict(self, features: Any) -> np.ndarray:
@@ -154,12 +330,17 @@ class FittedTabularMLP:
         """
         torch = _require_torch()
         if self._network is None:
-            network = _build_network(torch, len(self.feature_names), self.config.hidden_dims, self.config.dropout)
+            width = _input_width(self.relative_features, self.feature_names)
+            network = _build_network(torch, width, self.config.hidden_dims, self.config.dropout)
             network.load_state_dict(self.state_dict)
             network.eval()
             self._network = network
         matrix = _feature_matrix(features, self.feature_names, label="features")
-        return _predict_original_scale(torch, self._network, matrix, self.y_mean, self.y_std)
+        return _predict_original_scale(
+            torch, self._network, _network_inputs(self.relative_features, matrix, self.feature_names), self.y_mean, self.y_std,
+            offset=_offset_seconds(self.lap_offset, matrix, self.feature_names),
+            input_clip=self.config.input_clip,
+        )
 
 
 @dataclass(frozen=True)
@@ -234,18 +415,27 @@ class TabularMLPPyfuncModel(PythonModel):
         self._feature_names: Tuple[str, ...] = ()
         self._y_mean = 0.0
         self._y_std = 1.0
+        self._lap_offset: Optional[LapOffset] = None
+        self._relative_features: Optional[RelativeFeatures] = None
+        self._input_clip: Optional[float] = None
 
     def load_context(self, context: Any) -> None:
         torch = _require_torch()
         checkpoint = load_mlp_checkpoint(Path(context.artifacts["checkpoint"]))
         feature_names = tuple(checkpoint["feature_names"])
-        network = _build_network(torch, len(feature_names), tuple(checkpoint["hidden_dims"]), checkpoint["dropout"])
+        relative = checkpoint.get("relative_features")
+        self._relative_features = RelativeFeatures.from_dict(relative) if relative else None
+        width = _input_width(self._relative_features, feature_names)
+        network = _build_network(torch, width, tuple(checkpoint["hidden_dims"]), checkpoint["dropout"])
         network.load_state_dict(checkpoint["state_dict"])
         network.eval()
         self._network = network
         self._feature_names = feature_names
         self._y_mean = float(checkpoint["y_mean"])
         self._y_std = float(checkpoint["y_std"])
+        offset = checkpoint.get("lap_offset")
+        self._lap_offset = LapOffset(**offset) if offset else None
+        self._input_clip = checkpoint.get("input_clip")
 
     # MLflow 3 reads this ``model_input`` hint: ``pd.DataFrame`` keeps the input
     # untouched (no type-hint schema inference); the logged signature governs it.
@@ -257,7 +447,11 @@ class TabularMLPPyfuncModel(PythonModel):
         if self._network is None:
             raise RuntimeError("the MLP pyfunc model has not been loaded; call load_context first")
         matrix = _feature_matrix(model_input, self._feature_names, label="model_input")
-        return _predict_original_scale(torch, self._network, matrix, self._y_mean, self._y_std)
+        return _predict_original_scale(
+            torch, self._network, _network_inputs(self._relative_features, matrix, self._feature_names), self._y_mean, self._y_std,
+            offset=_offset_seconds(self._lap_offset, matrix, self._feature_names),
+            input_clip=self._input_clip,
+        )
 
 
 def train_tabular_mlp(
@@ -268,6 +462,8 @@ def train_tabular_mlp(
     *,
     feature_names: Sequence[str],
     config: MLPConfig,
+    lap_offset: Optional[LapOffset] = None,
+    feature_scaling: Optional[Mapping[str, Tuple[float, float]]] = None,
 ) -> FittedTabularMLP:
     """Train the MLP on ``train`` with early stopping on the finite ``val`` targets.
 
@@ -275,10 +471,24 @@ def train_tabular_mlp(
     statistics come from the remaining training targets only. When ``val`` has
     no finite target, the best epoch is chosen on the training loss and
     ``best_val_loss`` is ``None``.
+
+    ``lap_offset`` locates the current lap time and is required when
+    ``config.target_mode`` is ``"delta"`` or ``config.feature_mode`` is
+    ``"relative"``; the latter also needs ``feature_scaling``, the ``(mean, scale)``
+    M6 standardised each lap-time column with. ``config.max_train_lap_seconds``
+    drops training rows whose target (or current lap, when known) is longer;
+    validation rows are never dropped.
     """
     torch = _require_torch()
     config = _validated_config(config)
     names = _validated_feature_names(feature_names)
+    if config.target_mode == "delta" and lap_offset is None:
+        raise ValueError("target_mode='delta' needs a lap_offset")
+    if config.feature_mode == "relative" and lap_offset is None:
+        raise ValueError("feature_mode='relative' needs a lap_offset")
+    if lap_offset is not None and lap_offset.feature not in names:
+        raise ValueError(f"lap_offset feature {lap_offset.feature!r} is not one of feature_names")
+    model_offset = lap_offset if config.target_mode == "delta" else None
 
     train_matrix = _feature_matrix(train_x, names, label="train_x")
     train_targets = _target_vector(train_y, len(train_matrix), label="train_y")
@@ -287,6 +497,16 @@ def train_tabular_mlp(
         raise ValueError("train_y contains no finite targets")
     train_matrix = train_matrix[train_mask]
     train_targets = train_targets[train_mask]
+    finite_rows = len(train_targets)
+    if config.max_train_lap_seconds is not None:
+        keep = train_targets <= config.max_train_lap_seconds
+        if lap_offset is not None:
+            keep &= lap_offset.seconds(train_matrix, names) <= config.max_train_lap_seconds
+        if not np.any(keep):
+            raise ValueError("max_train_lap_seconds drops every training row")
+        train_matrix = train_matrix[keep]
+        train_targets = train_targets[keep]
+    rows_dropped = finite_rows - len(train_targets)
 
     val_matrix_all = _feature_matrix(val_x, names, label="val_x", require_finite=False)
     val_targets_all = _target_vector(val_y, len(val_matrix_all), label="val_y")
@@ -296,11 +516,26 @@ def train_tabular_mlp(
     if val_matrix.size and not np.isfinite(val_matrix).all():
         raise ValueError("val_x has missing or non-finite feature values in rows with a finite target")
     has_validation = len(val_targets) > 0
+    if model_offset is not None:
+        train_targets = train_targets - model_offset.seconds(train_matrix, names)
+        val_targets = val_targets - model_offset.seconds(val_matrix, names)
+    relative: Optional[RelativeFeatures] = None
+    if config.feature_mode == "relative":
+        relative = RelativeFeatures.fit(train_matrix, names, lap_offset, feature_scaling or {})
+        if not relative.output_names(names):
+            raise ValueError("feature_mode='relative' leaves no network inputs")
+    train_matrix = _clipped(_network_inputs(relative, train_matrix, names), config.input_clip)
+    val_matrix = _clipped(_network_inputs(relative, val_matrix, names), config.input_clip)
 
     # Anti-leakage: scaling statistics come from the training targets alone.
     if config.scale_target:
         y_mean = float(np.mean(train_targets))
         raw_std = float(np.std(train_targets))
+        if config.target_scaling == "robust":
+            median = float(np.median(train_targets))
+            mad_std = MAD_TO_STD * float(np.median(np.abs(train_targets - median)))
+            if mad_std >= MIN_TARGET_STD:  # more than half identical targets: keep the mean/std
+                y_mean, raw_std = median, mad_std
         y_std = raw_std if raw_std >= MIN_TARGET_STD else 1.0
     else:
         y_mean, y_std = 0.0, 1.0
@@ -314,7 +549,7 @@ def train_tabular_mlp(
     torch.use_deterministic_algorithms(True, warn_only=True)
     try:
         device = torch.device("cpu")
-        network = _build_network(torch, len(names), config.hidden_dims, config.dropout).to(device)
+        network = _build_network(torch, train_matrix.shape[1], config.hidden_dims, config.dropout).to(device)
         total_params = int(sum(parameter.numel() for parameter in network.parameters()))
         loss_fn = torch.nn.SmoothL1Loss(beta=1.0) if config.loss == "huber" else torch.nn.MSELoss()
         optimizer = torch.optim.Adam(
@@ -410,6 +645,10 @@ def train_tabular_mlp(
         best_val_loss=float(best_monitored) if has_validation else None,
         total_params=total_params,
         history=history,
+        lap_offset=model_offset,
+        relative_features=relative,
+        train_rows=len(train_matrix),
+        train_rows_dropped=rows_dropped,
     )
     fitted._network = network
     return fitted
@@ -631,6 +870,17 @@ def save_mlp_checkpoint(fitted: FittedTabularMLP, path: Path) -> Path:
         "y_mean": float(fitted.y_mean),
         "y_std": float(fitted.y_std),
         "scale_target": bool(fitted.config.scale_target),
+        "input_clip": fitted.config.input_clip,
+        "relative_features": None if fitted.relative_features is None else fitted.relative_features.to_dict(),
+        "lap_offset": (
+            None
+            if fitted.lap_offset is None
+            else {
+                "feature": str(fitted.lap_offset.feature),
+                "mean": float(fitted.lap_offset.mean),
+                "scale": float(fitted.lap_offset.scale),
+            }
+        ),
     }
     torch.save(payload, target)
     return target
@@ -645,7 +895,7 @@ def load_mlp_checkpoint(path: Path) -> Dict[str, Any]:
     missing = [key for key in _CHECKPOINT_KEYS if key not in payload]
     if missing:
         raise ValueError(f"MLP checkpoint {path} is missing keys: {missing}")
-    if payload["format_version"] != CHECKPOINT_FORMAT_VERSION:
+    if payload["format_version"] not in SUPPORTED_CHECKPOINT_FORMAT_VERSIONS:
         raise ValueError(f"unsupported MLP checkpoint format version: {payload['format_version']!r}")
     return payload
 
@@ -764,12 +1014,40 @@ def _metric_value(split_metrics: Any, model_key: str, metric: str) -> Optional[f
     return float(value)
 
 
-def _predict_original_scale(torch: Any, network: Any, matrix: np.ndarray, y_mean: float, y_std: float) -> np.ndarray:
+def _clipped(matrix: np.ndarray, limit: Optional[float]) -> np.ndarray:
+    return matrix if limit is None else np.clip(matrix, -limit, limit)
+
+
+def _network_inputs(
+    relative: Optional[RelativeFeatures], matrix: np.ndarray, feature_names: Sequence[str]
+) -> np.ndarray:
+    return matrix if relative is None else relative.transform(matrix, feature_names)
+
+
+def _input_width(relative: Optional[RelativeFeatures], feature_names: Sequence[str]) -> int:
+    return len(feature_names) if relative is None else len(relative.output_names(feature_names))
+
+
+def _offset_seconds(offset: Optional[LapOffset], matrix: np.ndarray, feature_names: Sequence[str]) -> Any:
+    """Current lap time per row for a delta model, 0 for an absolute one."""
+    return 0.0 if offset is None else offset.seconds(matrix, feature_names)
+
+
+def _predict_original_scale(
+    torch: Any,
+    network: Any,
+    matrix: np.ndarray,
+    y_mean: float,
+    y_std: float,
+    *,
+    offset: Any = 0.0,
+    input_clip: Optional[float] = None,
+) -> np.ndarray:
     network.eval()
-    inputs = torch.from_numpy(np.ascontiguousarray(matrix, dtype=np.float32))
+    inputs = torch.from_numpy(np.ascontiguousarray(_clipped(matrix, input_clip), dtype=np.float32))
     with torch.no_grad():
         scaled = network(inputs).reshape(-1).cpu().numpy()
-    return scaled.astype(np.float64) * float(y_std) + float(y_mean)
+    return scaled.astype(np.float64) * float(y_std) + float(y_mean) + offset
 
 
 def _feature_matrix(
@@ -862,6 +1140,16 @@ def _validated_config(config: MLPConfig) -> MLPConfig:
          "min_delta must be a finite number >= 0"),
         (config.loss in ("huber", "mse"), "loss must be 'huber' or 'mse'"),
         (isinstance(config.scale_target, (bool, np.bool_)), "scale_target must be a boolean"),
+        (config.target_mode in ("absolute", "delta"), "target_mode must be 'absolute' or 'delta'"),
+        (config.target_scaling in ("standard", "robust"), "target_scaling must be 'standard' or 'robust'"),
+        (config.feature_mode in ("encoded", "relative"), "feature_mode must be 'encoded' or 'relative'"),
+        (config.input_clip is None or (_is_real(config.input_clip) and math.isfinite(config.input_clip)
+                                       and config.input_clip > 0),
+         "input_clip must be None or a finite number > 0"),
+        (config.max_train_lap_seconds is None or (_is_real(config.max_train_lap_seconds)
+                                                  and math.isfinite(config.max_train_lap_seconds)
+                                                  and config.max_train_lap_seconds > 0),
+         "max_train_lap_seconds must be None or a finite number > 0"),
         (_is_int(config.random_seed), "random_seed must be an integer"),
         (isinstance(config.lr_scheduler, str) and config.lr_scheduler in ("none", "reduce_on_plateau"),
          "lr_scheduler must be 'none' or 'reduce_on_plateau'"),
@@ -888,6 +1176,10 @@ def _validated_config(config: MLPConfig) -> MLPConfig:
         early_stopping_patience=int(config.early_stopping_patience),
         min_delta=float(config.min_delta),
         scale_target=bool(config.scale_target),
+        input_clip=None if config.input_clip is None else float(config.input_clip),
+        max_train_lap_seconds=(
+            None if config.max_train_lap_seconds is None else float(config.max_train_lap_seconds)
+        ),
         random_seed=int(config.random_seed),
         lr_scheduler_factor=float(config.lr_scheduler_factor),
         lr_scheduler_patience=int(config.lr_scheduler_patience),

@@ -189,8 +189,10 @@ FAST_MLP = {
     "batch_size": 4,
     "max_epochs": 6,
     "early_stopping_patience": 3,
+    "target_mode": "absolute",  # its scaling statistics are checked against the raw train targets
+    "target_scaling": "standard",
 }
-MODEL_FAMILIES = {"mlp", "linear_regression", "reference_mean"}
+MODEL_FAMILIES = {"mlp", "linear_regression", "reference_mean", "persistence"}
 
 
 def _with_training(settings: AppSettings, **training: Any) -> AppSettings:
@@ -392,7 +394,7 @@ def test_linear_regression_still_trains_and_registers_when_torch_is_missing(synt
 
     assert result.model_type == "linear_regression"
     assert result.model_name == settings.training.registered_model_name
-    assert set(result.metrics["test"]) == {"linear_regression", "reference_mean"}
+    assert set(result.metrics["test"]) == {"linear_regression", "reference_mean", "persistence"}
     assert result.metrics["test"]["linear_regression"]["mae"] is not None
     saved_report = json.loads(Path(result.report_path).read_text(encoding="utf-8"))
     assert saved_report["model_type"] == "linear_regression"
@@ -604,3 +606,20 @@ def test_linear_regression_report_has_no_dl_sections_and_needs_no_torch(
     assert "training_history.json" not in artifacts
     assert client.get_metric_history(result.run_id, "train.mlp.lr") == []
     assert len(client.search_model_versions(f"name='{settings.training.registered_model_name}'")) == 1
+
+
+def test_persistence_repeats_the_current_lap_in_seconds(synthetic_m6) -> None:
+    pytest.importorskip("mlflow", reason="install the optional training extra")
+    settings, m6_report_path, m6_payload = synthetic_m6
+    result = TrainingRunner(settings, m6_report_path=str(m6_report_path), model_type="linear_regression").run()
+
+    for split in ("train", "validation", "test"):
+        paths = {
+            item["artifact"]: item["path"] for item in m6_payload["artifact_files"] if item["split"] == split
+        }
+        data = pd.read_parquet(paths["dataset.parquet"])
+        current = pd.to_numeric(data["lap_duration"], errors="coerce").astype("float64")
+        target = pd.read_parquet(paths["features.parquet"])["next_lap_time"].to_numpy(dtype="float64")
+        if current.notna().all():
+            errors = np.abs(current.to_numpy() - target)
+            assert result.metrics[split]["persistence"]["mae"] == pytest.approx(np.nanmean(errors))

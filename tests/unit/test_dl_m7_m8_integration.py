@@ -158,14 +158,14 @@ def _expected_seconds(runs: MLPRuns, count: int) -> np.ndarray:
     return np.asarray(model.predict(matrix.loc[:, columns].head(count).astype("float64")), dtype="float64")
 
 
-def _assert_seconds_scale(values: List[float], actual_seconds: List[float], y_mean: float) -> None:
+def _assert_seconds_scale(values: List[float], actual_seconds: List[float]) -> None:
     """Predictions are next_lap_time in seconds (~90 s), never standardised units (~0)."""
     assert all(np.isfinite(values))
     assert all(80.0 <= value <= 110.0 for value in values)
     assert all(abs(value) > 50.0 for value in values)
     assert all(90.0 <= value <= 100.0 for value in actual_seconds)
     assert float(np.mean(np.abs(np.asarray(values) - np.asarray(actual_seconds)))) < 10.0
-    assert abs(float(np.mean(values)) - y_mean) < 10.0
+    assert abs(float(np.mean(values)) - float(np.mean(actual_seconds))) < 10.0
 
 
 # --------------------------------------------------------------------------- #
@@ -221,7 +221,7 @@ def test_m7_mlp_registers_a_pyfunc_with_ordered_signature_and_m6_hashes(mlp_runs
     assert report["registered_model"]["uri"] == result.model_uri
     assert report["registered_model"]["recovery_check"] == "passed"
     assert report["config"] == json.loads(_download(result.run_id, "training_config.json").read_text(encoding="utf-8"))
-    assert set(report["metrics"]["test"]) == {"mlp", "linear_regression", "reference_mean"}
+    assert set(report["metrics"]["test"]) == {"mlp", "linear_regression", "reference_mean", "persistence"}
 
 
 def test_m7_mlp_model_directory_has_no_symlinks_and_package_safe_names(mlp_runs) -> None:
@@ -345,7 +345,7 @@ def test_m8_serves_the_published_mlp_package_without_refitting(
     values = [item["value"] for item in body["predictions"]]
     assert [item["index"] for item in body["predictions"]] == list(range(len(records)))
     report = json.loads(package.artifacts["training_report.json"].decode("utf-8"))
-    _assert_seconds_scale(values, rows["next_lap_time"].astype(float).tolist(), report["mlp_training"]["y_mean"])
+    _assert_seconds_scale(values, rows["next_lap_time"].astype(float).tolist())
     # M8 (raw records -> M6 transform -> pyfunc) agrees with the pyfunc on M6's encoded matrix
     np.testing.assert_allclose(values, _expected_seconds(runs, len(records)), rtol=1e-5, atol=1e-5)
 
@@ -385,7 +385,7 @@ def test_m8_serves_the_mlp_from_the_matched_m7_run_without_refitting(mlp_runs, m
     assert response.status_code == 200
     values = [item["value"] for item in response.json()["predictions"]]
     report = json.loads(Path(result.report_path).read_text(encoding="utf-8"))
-    _assert_seconds_scale(values, rows["next_lap_time"].astype(float).tolist(), report["mlp_training"]["y_mean"])
+    _assert_seconds_scale(values, rows["next_lap_time"].astype(float).tolist())
     np.testing.assert_allclose(values, service.predict(records), rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(values, _expected_seconds(runs, len(records)), rtol=1e-5, atol=1e-5)
 
@@ -474,6 +474,6 @@ def test_refined_mlp_is_published_and_served_with_pfi_scheduler_and_diagnosis(
     assert response.status_code == 200
     values = [item["value"] for item in response.json()["predictions"]]
     _assert_seconds_scale(
-        values, rows["next_lap_time"].astype(float).tolist(), packaged_report["mlp_training"]["y_mean"]
+        values, rows["next_lap_time"].astype(float).tolist()
     )
     np.testing.assert_allclose(values, _expected_seconds(runs, len(records)), rtol=1e-5, atol=1e-5)

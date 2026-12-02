@@ -356,7 +356,7 @@ def _extract_baselines(metrics: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
         split_map = metrics.get(split) or {}
         baselines[split] = {
             key: split_map[key]
-            for key in ("reference_mean", "linear_regression")
+            for key in ("reference_mean", "linear_regression", "persistence")
             if key in split_map
         }
     return baselines
@@ -497,7 +497,10 @@ def _render_markdown_report(
     for baseline_key, baseline_label in (
         ("reference_mean", "Baseline: `DummyRegressor(mean)`"),
         ("linear_regression", "Baseline: `LinearRegression`"),
+        ("persistence", "Baseline: persistence (next lap = current lap)"),
     ):
+        if baseline_key == "persistence" and not any(baseline_key in (v or {}) for v in baselines.values()):
+            continue
         lines.append(
             f"| {baseline_label} "
             f"| {_fmt_float(_split_metric(baselines, 'train', baseline_key, 'mae'))} "
@@ -525,6 +528,16 @@ def _render_markdown_report(
             f"| {_fmt_float(_split_metric(metrics, 'test', 'mlp', 'r2'))} |"
         )
     lines.append("")
+    winner_mae = _split_metric(winner_candidate["metrics"], "validation", "mlp", "mae")
+    persistence_mae = _split_metric(baselines, "validation", "persistence", "mae")
+    if winner_mae is not None and persistence_mae is not None and winner_mae >= persistence_mae:
+        lines.extend(
+            [
+                f"> **Caution:** the winner does not beat persistence on validation "
+                f"(MAE {_fmt_float(winner_mae)} vs {_fmt_float(persistence_mae)}).",
+                "",
+            ]
+        )
 
     lines.extend(
         [
