@@ -15,7 +15,7 @@ from f1_race_intelligence.validation.validators import (
     FileContext,
 )
 
-from factories import MEETING_KEY, SESSION_KEY, car_data_record, driver_record, lap_record
+from factories import MEETING_KEY, SESSION_KEY, car_data_record, driver_record, lap_record, weather_record
 
 
 def context_for(endpoint: str, records: Sequence[Any], **overrides: Any) -> FileContext:
@@ -192,7 +192,7 @@ def test_an_unknown_drs_code_is_info_because_drs_is_a_state_code() -> None:
     assert findings[0].details["observed"] == [99]
 
 
-def test_a_stint_that_ends_before_it_starts_is_an_error() -> None:
+def test_a_stint_that_ends_before_it_starts_is_a_warning_because_m4_drops_it() -> None:
     records = [
         {"session_key": SESSION_KEY, "driver_number": 1, "stint_number": 1,
          "lap_start": 20, "lap_end": 5, "compound": "SOFT", "tyre_age_at_start": 0},
@@ -200,8 +200,36 @@ def test_a_stint_that_ends_before_it_starts_is_an_error() -> None:
 
     findings = run_rule(validators.RULE_VALUES, context_for("stints", records))
 
-    assert severities(findings) == [Severity.ERROR]
+    assert severities(findings) == [Severity.WARNING]
     assert findings[0].details["examples"] == [{"lap_start": 20, "lap_end": 5}]
+
+
+def test_a_stint_that_covered_no_laps_is_info() -> None:
+    """lap_start=1, lap_end=0: tyres changed under a lap-1 red flag (Monaco 2024)."""
+    records = [
+        {"session_key": SESSION_KEY, "driver_number": 1, "stint_number": 1,
+         "lap_start": 1, "lap_end": 0, "compound": "MEDIUM", "tyre_age_at_start": 0},
+        {"session_key": SESSION_KEY, "driver_number": 1, "stint_number": 2,
+         "lap_start": 1, "lap_end": 76, "compound": "HARD", "tyre_age_at_start": 0},
+    ]
+
+    findings = run_rule(validators.RULE_VALUES, context_for("stints", records))
+
+    assert severities(findings) == [Severity.INFO]
+    assert findings[0].details["examples"] == [{"lap_start": 1, "lap_end": 0}]
+
+
+def test_a_glitched_gear_is_a_warning_not_an_error() -> None:
+    findings = run_rule(validators.RULE_VALUES, context_for("car_data", [car_data_record(1, 1, n_gear=14)]))
+
+    assert severities(findings) == [Severity.WARNING]
+    assert findings[0].details["field"] == "n_gear"
+
+
+def test_mexico_city_air_pressure_is_valid() -> None:
+    findings = run_rule(validators.RULE_VALUES, context_for("weather", [weather_record(0, pressure=781.2)]))
+
+    assert findings == []
 
 
 def test_an_unknown_tyre_compound_is_info() -> None:
@@ -266,6 +294,16 @@ def test_duplicates_on_the_natural_key_are_an_error() -> None:
     assert severities(findings) == [Severity.ERROR]
     assert findings[0].affected_records == 1
     assert findings[0].details["natural_key"] == ["session_key", "driver_number", "lap_number"]
+
+
+def test_repeated_race_control_messages_are_a_warning_because_m4_drops_them() -> None:
+    message = {"session_key": SESSION_KEY, "date": "2023-07-30T13:40:00+00:00", "message": "WAVED BLUE FLAG FOR CAR 2"}
+    context = context_for("race_control", [dict(message), dict(message), dict(message)])
+
+    findings = run_rule(RULE_DUPLICATES, context)
+
+    assert severities(findings) == [Severity.WARNING]
+    assert findings[0].affected_records == 2
 
 
 def test_duplicate_detection_is_skipped_when_no_natural_key_is_defined() -> None:

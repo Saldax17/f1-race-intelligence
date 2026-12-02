@@ -524,28 +524,41 @@ def _validate_cross_fields(context: FileContext) -> List[ValidationResult]:
     if context.endpoint != "stints":
         return []
 
-    broken = 0
-    examples: List[Any] = []
+    # lap_end == lap_start - 1 is a stint that covered no laps: tyres fitted
+    # and changed before the lap was completed (lap-1 red flags, 2023-2025).
+    # Anything further back is inconsistent. M4 drops both kinds before
+    # assigning compounds, so neither blocks the session.
+    zero_lap: List[Any] = []
+    broken: List[Any] = []
     for record in context.records:
         if not isinstance(record, Mapping):
             continue
         start, end = record.get("lap_start"), record.get("lap_end")
         if isinstance(start, int) and isinstance(end, int) and end < start:
-            broken += 1
-            if len(examples) < _MAX_EXAMPLES:
-                examples.append({"lap_start": start, "lap_end": end})
+            (zero_lap if end == start - 1 else broken).append({"lap_start": start, "lap_end": end})
 
-    if not broken:
-        return []
-    return [
-        context.result(
-            RULE_VALUES,
-            "Stints end before they start",
-            severity=Severity.ERROR,
-            affected_records=broken,
-            details={"examples": examples},
+    results: List[ValidationResult] = []
+    if zero_lap:
+        results.append(
+            context.result(
+                RULE_VALUES,
+                "Stints that covered no laps (lap_end = lap_start - 1); M4 drops them",
+                severity=Severity.INFO,
+                affected_records=len(zero_lap),
+                details={"examples": zero_lap[:_MAX_EXAMPLES]},
+            )
         )
-    ]
+    if broken:
+        results.append(
+            context.result(
+                RULE_VALUES,
+                "Stints end before they start; M4 drops them",
+                severity=Severity.WARNING,
+                affected_records=len(broken),
+                details={"examples": broken[:_MAX_EXAMPLES]},
+            )
+        )
+    return results
 
 
 def validate_missing_values(context: FileContext, analysis: RecordAnalysis) -> List[ValidationResult]:
@@ -632,8 +645,12 @@ def validate_duplicates(context: FileContext, analysis: RecordAnalysis) -> List[
     return [
         context.result(
             RULE_DUPLICATES,
-            "Records repeat on the endpoint's natural key",
-            severity=Severity.ERROR,
+            (
+                "Records repeat on the endpoint's natural key; M4 keeps one of each"
+                if context.spec.duplicates_dropped
+                else "Records repeat on the endpoint's natural key"
+            ),
+            severity=Severity.WARNING if context.spec.duplicates_dropped else Severity.ERROR,
             affected_records=analysis.duplicate_records,
             details={
                 "natural_key": list(context.spec.natural_key),

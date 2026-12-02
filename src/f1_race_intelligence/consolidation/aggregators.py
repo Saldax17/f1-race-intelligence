@@ -360,6 +360,11 @@ def count_race_control(records: List[Mapping[str, Any]], base: pd.DataFrame) -> 
         return base
 
     raw = pd.DataFrame.from_records(records)
+    # The same message at the same instant is one event published twice
+    # (validation reports it); count it once instead of dropping the session.
+    key = [column for column in ("date", "message", "driver_number") if column in raw.columns]
+    if "date" in key and "message" in key:
+        raw = raw.drop_duplicates(subset=key, keep="first")
     raw["lap_number"] = pd.to_numeric(raw.get("lap_number"), errors="coerce")
     raw = raw.dropna(subset=["lap_number"])
     if raw.empty:
@@ -403,7 +408,13 @@ def attach_stints(base: pd.DataFrame, records: List[Mapping[str, Any]]) -> pd.Da
     stints = pd.DataFrame.from_records(records)
     for column in ("driver_number", "stint_number", "lap_start", "lap_end", "tyre_age_at_start"):
         stints[column] = pd.to_numeric(stints.get(column), errors="coerce")
-    stints = stints.dropna(subset=["driver_number", "lap_start"]).sort_values("lap_start", kind="stable")
+    stints = stints.dropna(subset=["driver_number", "lap_start"])
+    # A stint ending before it starts covered no laps (lap_end = lap_start - 1,
+    # tyres changed under a lap-1 red flag) or is inconsistent. Either way it
+    # must not win the as-of match: it shares lap_start with the real stint
+    # and would leave that lap without a compound.
+    stints = stints[~(stints["lap_end"].notna() & (stints["lap_end"] < stints["lap_start"]))]
+    stints = stints.sort_values("lap_start", kind="stable")
 
     left = base.reset_index().rename(columns={"index": "_row"}).sort_values("lap_number", kind="stable")
     merged = pd.merge_asof(

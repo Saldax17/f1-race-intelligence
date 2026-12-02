@@ -104,6 +104,10 @@ class EndpointSpec:
 
     natural_key_note: str = ""
 
+    duplicates_dropped: bool = False
+    """M4 drops repeats on the natural key record by record, so a repeat is
+    reported as a WARNING instead of an ERROR that would fail the session."""
+
     timestamp_fields: Tuple[str, ...] = ()
     """Fields that must parse as ISO 8601 timestamps."""
 
@@ -263,7 +267,17 @@ CAR_DATA = EndpointSpec(
         "speed": FieldSpec(types=(int,), minimum=0, maximum=400),
         # The current formula is limited to 15 000 rpm by regulation.
         "rpm": FieldSpec(types=(int,), minimum=0, maximum=20000),
-        "n_gear": FieldSpec(types=(int,), minimum=0, maximum=8),
+        "n_gear": FieldSpec(
+            types=(int,),
+            minimum=0,
+            maximum=49,
+            plausible=(0.0, 8.0),
+            note=(
+                "F1 gearboxes have 8 forward ratios, but a few dozen samples per session read 9-49 "
+                "(2023-2025 races). They are telemetry glitches: M4 drops them per sample (MAX_GEAR), "
+                "so they are reported as implausible rather than blocking the session."
+            ),
+        ),
         "throttle": FieldSpec(
             types=(int,),
             minimum=0,
@@ -336,7 +350,9 @@ STINTS = EndpointSpec(
         "driver_number": _DRIVER_NUMBER,
         "stint_number": _identifier(maximum=50),
         "lap_start": _identifier(maximum=100),
-        "lap_end": _identifier(maximum=100),
+        # 0 is real: a stint fitted for lap 1 and changed before completing it
+        # (lap-1 red flag) is reported as lap_start=1, lap_end=0.
+        "lap_end": _identifier(maximum=100, minimum=0),
         "compound": FieldSpec(types=(str,), allowed=KNOWN_COMPOUNDS),
         "tyre_age_at_start": FieldSpec(types=(int,), minimum=0, maximum=100),
     },
@@ -372,7 +388,11 @@ WEATHER = EndpointSpec(
         "air_temperature": FieldSpec(minimum=-30, maximum=70, plausible=(-10.0, 50.0)),
         "track_temperature": FieldSpec(minimum=-30, maximum=100, plausible=(-10.0, 70.0)),
         "humidity": FieldSpec(minimum=0, maximum=100),
-        "pressure": FieldSpec(minimum=800, maximum=1100),
+        "pressure": FieldSpec(
+            minimum=700,
+            maximum=1100,
+            note="Station pressure in hPa. Mexico City (~2,240 m) reads about 780 hPa, so 800 was too strict.",
+        ),
         "rainfall": FieldSpec(types=(int, float), minimum=0, allowed=frozenset({0, 1})),
         "wind_direction": FieldSpec(types=(int,), minimum=0, maximum=360),
         "wind_speed": FieldSpec(minimum=0, maximum=150, plausible=(0.0, 50.0)),
@@ -382,7 +402,12 @@ WEATHER = EndpointSpec(
 RACE_CONTROL = EndpointSpec(
     name="race_control",
     natural_key=("session_key", "date", "message"),
-    natural_key_note="Verified unique; messages repeat but not at the same instant.",
+    natural_key_note=(
+        "Unique on almost every session; messages repeat but rarely at the same instant. "
+        "Session 9133 (2023) repeats one blue flag message 8 times at the same instant; "
+        "M4 keeps one of each."
+    ),
+    duplicates_dropped=True,
     timestamp_fields=("date",),
     order_field="date",
     fields={
