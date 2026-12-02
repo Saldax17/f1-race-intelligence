@@ -365,8 +365,9 @@ def test_state_machine_commands_carry_the_scope_that_registers_provenance_and_co
 
 def test_a_failed_validation_keeps_its_behaviour_and_never_completes_the_session(build_raw, raw_root, tmp_path):
     """The full scope is a precondition for recording provenance, not a way around M3 FAIL."""
+    # Gear 60 is beyond the hard maximum (49); 9-49 is only implausible and would not FAIL.
     bad_gear = {
-        driver: [car_data_record(driver, 10.0, n_gear=20), car_data_record(driver, 20.0)] for driver in DRIVERS
+        driver: [car_data_record(driver, 10.0, n_gear=60), car_data_record(driver, 20.0)] for driver in DRIVERS
     }
     build_raw(car_data=bad_gear, pit=[])
     config = write_config(tmp_path, raw_root, DEFAULT_ENDPOINTS)
