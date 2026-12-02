@@ -42,17 +42,49 @@ paso puede repetirse sin duplicar ni corromper resultados.
   y de la demostración (tanto lineales como del MLP) salen de datos sintéticos
   y **no** son resultados académicos de rendimiento.
 - La infraestructura AWS (SAM/Step Functions/ECS/Lambda/alarmas) está definida
-  en código y validada estáticamente (`sam validate --lint`) y por simulación;
-  **no está desplegada ni se ha validado en AWS real**
-  ([infra/aws_status.json](infra/aws_status.json)). M7 y M8 no existen en AWS:
-  MLflow usa SQLite local, PyTorch entrena en CPU local (sin SageMaker) y el
-  serving es un prototipo local.
-- Auditorías independientes (Antigravity): la planificación incremental y la
-  admisión (R1, R1.1 y R1.2) obtuvieron *APPROVED WITH MINOR FINDINGS* (su único
-  hallazgo menor, `pythonpath = ["src"]` en `pyproject.toml`, está corregido);
-  el backfill por temporadas y la protección de M6 (R2) y la robustez ante el
-  resultado de ECS (R3) obtuvieron *APPROVED*. La validación en AWS real sigue
-  pendiente.
+  en código y cubierta por las pruebas de plantilla y de la state machine
+  (`tests/infra`), además de validaciones por simulación. `sam validate --lint`
+  sobre la plantilla de `master` no pasa limpiamente: termina con código 1
+  por el aviso `W3005` en `ForecastFunctionLogGroup` (`DependsOn` redundante
+  con el `Ref` de `LoggingConfig.LogGroup`; sin efecto funcional y aún sin
+  corregir, ver [infra/README.md](infra/README.md), «Pendientes abiertos»,
+  punto 1).
+
+  El despliegue en `dev` está reportado y no es reproducible desde el
+  repositorio: corresponde a la plantilla anterior a M7, con
+  imagen `15f67cc` en la Task Definition revisión 3 y la state machine
+  desplegada con 34 estados. Tras la ventana de demo, el 2026-11-30 se
+  verificó que `PipelineEnabled=false` y el calendario está `DISABLED`.
+  ([infra/aws_status.json](infra/aws_status.json),
+  [infra/README.md](infra/README.md)).
+
+  Se realizaron pruebas manuales en Fargate con la imagen `800931b` para
+  Abu Dabi 2025 (year=2025, meeting_key=1276, session_key=9839):
+  M2 completó la extracción de los 11 endpoints; M3 obtuvo `WARNING`,
+  sin errores, por los valores nulos de `drivers.country_code`; y M4
+  generó correctamente el Parquet de consolidación. Sin embargo, M4 no
+  pudo registrar su procedencia incremental debido a un defecto en la ruta
+  de almacenamiento de su informe. Por ello M5 y M6 no se ejecutaron.
+  La corrección de procedencia M4/M5 está integrada en `master` (`f7bd906`,
+  merge `52e1147`); ya no está pendiente en una rama separada.
+  Estas pruebas fueron manuales y no validan la orquestación de Step Functions.
+
+  M7 y M8 no están desplegados como infraestructura en AWS: la plantilla
+  de `master` contiene recursos de M7 que no forman parte del stack desplegado.
+  MLflow utiliza SQLite local, PyTorch entrena en CPU local (sin SageMaker)
+  y el serving continúa siendo un prototipo local.
+
+La imagen batch mas reciente se reporta publicada en ECR con la etiqueta
+`15f67cc`; su digest no esta registrado en el repositorio (ver informe de
+cierre). El escaneo reportado para esa imagen es **1 MEDIUM, 0 HIGH y
+0 CRITICAL**. La imagen anterior `800931b` conserva el digest
+`sha256:8e0f4dfac71aeb1a8a6d9c565395354b2ed9c6b4869b744a7bd7c64eee9fba47`.
+Su escaneo terminó con **15 HIGH, 25 MEDIUM y 5 LOW**.
+Estos datos de ECR son reportados y no reproducibles desde el repositorio.
+
+La state machine desplegada se reporta con 34 estados y el comando de M3 con
+`--strict`. La imagen usa PyArrow 25.0.1 personalizado sin ZSTD; Snappy y gzip
+estan habilitados, mientras lz4, brotli, bz2 y zstd quedan fuera por diseno.
 
 ### Componentes y responsabilidades
 
@@ -64,7 +96,8 @@ paso puede repetirse sin duplicar ni corromper resultados.
 | M4 | Consolidación a Piloto × Carrera × Vuelta | `raw/` + informe M3 → dataset por sesión | §11 |
 | M5 | Features y target `next_lap_time`, con guardas anti-leakage | dataset M4 → features por sesión | §12 |
 | M6 | Dataset de modelado: split cronológico por carrera y preprocesado ajustado solo con train | features de **todo** el histórico → splits, preprocesador y esquema con hashes | §13 |
-| M7 | Entrenamiento (`linear_regression`, MLP tabular PyTorch con `ReduceLROnPlateau`, PFI en `validation` y diagnóstico de generalización), comparación experimental (`m7-compare`), MLflow y registro | informe M6 verificado → modelo registrado y reportes | [M07_TRAINING_MLFLOW.md](M07_TRAINING_MLFLOW.md), [M07_DEEP_LEARNING.md](M07_DEEP_LEARNING.md) |
+| M7 (tabular / DL) | Entrenamiento (`linear_regression`, MLP tabular PyTorch con `ReduceLROnPlateau`, PFI en `validation` y diagnóstico de generalización), comparación experimental (`m7-compare`), MLflow y registro | informe M6 verificado → modelo registrado y reportes | [M07_TRAINING_MLFLOW.md](M07_TRAINING_MLFLOW.md), [M07_DEEP_LEARNING.md](M07_DEEP_LEARNING.md) |
+| M7 (carrera) | Modelo tradicional jerárquico + Monte Carlo de posición final $N \times N$ desde vuelta *k*, verificación SHA-256 y MLflow opcional | `raw/` → versión inmutable (`manifest.json` + `PUBLISHED`) y pronóstico | [M07_RACE_MODEL.md](M07_RACE_MODEL.md) |
 | Publicación | Paquete inmutable y verificable de una versión registrada | modelo + artefactos M6 → `published-models/…` con manifiesto y `PUBLISHED` | [M07_MODEL_PUBLISHING.md](M07_MODEL_PUBLISHING.md) |
 | M8 | Serving FastAPI (`/live`, `/health`, `/model-info`, `/predict`) | paquete publicado (o URIs de MLflow) → predicciones | §19 |
 
@@ -129,8 +162,10 @@ terminan en `NotifyPipelineFailure`. Ver
 | M4: consolidación | §11 |
 | M5: features y target | §12 |
 | M6: dataset de modelado y guardas anti-leakage | §13 |
-| M7: entrenamiento y MLflow | [M07_TRAINING_MLFLOW.md](M07_TRAINING_MLFLOW.md) |
-| M7: Deep Learning (PyTorch Tabular MLP) | [M07_DEEP_LEARNING.md](M07_DEEP_LEARNING.md) |
+| M7 (tabular): entrenamiento y MLflow | [M07_TRAINING_MLFLOW.md](M07_TRAINING_MLFLOW.md) |
+| M7 (Deep Learning): PyTorch Tabular MLP | [M07_DEEP_LEARNING.md](M07_DEEP_LEARNING.md) |
+| M7 (carrera): modelo tradicional jerárquico y contrato unificado | [M07_RACE_MODEL.md](M07_RACE_MODEL.md) |
+| M7 (comparación): Modelo 1 (`race_model`) vs Ganador Modelo 2 (`mlp_deeper_reg`) | [M07_MODEL_COMPARISON.md](M07_MODEL_COMPARISON.md) |
 | Publicación de modelos | [M07_MODEL_PUBLISHING.md](M07_MODEL_PUBLISHING.md) |
 | M8: serving | §19 de este README |
 | Preparación para la nube y Docker | §14 |
@@ -170,8 +205,9 @@ versiones registradas de M7 y su carga verificada desde M8 se describe en
 > almacenamiento está desacoplado (local o S3), cada stage se ejecuta como
 > job batch independiente y existe una imagen Docker. El estado de diseño,
 > código, validación local y despliegue se mantiene en
-> [infra/aws_status.json](infra/aws_status.json); los estados de despliegue y
-> pruebas reales son **NO VERIFICABLES** sin evidencia humana. Ver
+> [infra/aws_status.json](infra/aws_status.json): el despliegue en `dev` figura como
+> desplegado parcialmente (reportado, no reproducible desde el repositorio) y las
+> pruebas funcionales en AWS real, como **NO VERIFICABLES**. Ver
 > [Preparación para la nube](#14-preparación-para-la-nube-aws-ready).
 
 ## 2. Arquitectura
@@ -1025,8 +1061,10 @@ volver a calcularlo y comprobarlo:
 
 > El estado de AWS se registra únicamente en
 > [infra/aws_status.json](infra/aws_status.json). El diseño, el código y la
-> validación local se distinguen del despliegue y de las pruebas reales; estos
-> últimos permanecen **NO VERIFICABLES** sin comprobación humana.
+> validación local se distinguen del despliegue y de las pruebas reales. El
+> despliegue en `dev` (sin M7) está reportado y no es reproducible desde el
+> repositorio; las pruebas funcionales en AWS real de M2–M6 con la imagen vigente
+> siguen **NO VERIFICABLES** hasta que se ejecuten.
 
 La lógica funcional, estadística y anti-leakage de M4/M5/M6 **no cambió**.
 Se verificó ejecutando el pipeline nuevo sobre los datos locales y
@@ -1105,10 +1143,20 @@ s3://<bucket>/<prefix>/
 ├── modeling/split=<train|validation|test>/runs/<run_id>/{dataset,features}.parquet (M6)
 ├── modeling/preprocessing/runs/<run_id>/{preprocessor.joblib,feature_schema.json}
 ├── manifests/extraction/[year=<y>/session=<s>/]manifest_<ts>.json
-├── manifests/{consolidation,features,modeling}/<stage>_report_<ts>.json
+├── manifests/{consolidation,features}/[year=<y>/session=<s>/]<stage>_report_<ts>.json
+├── manifests/modeling/<stage>_report_<ts>.json
+├── manifests/incremental/config=<huella>/year=<y>/session=<s>/{stages,state}.json
 ├── models/   (reservado para M7)
 └── logs/     (reservado; los logs van a stdout)
 ```
+
+Los informes de una ejecución acotada a una sesión (manifiesto de M2, informe de
+M3, de M4 y de M5) se guardan bajo `year=<y>/session=<s>/`; es el prefijo donde
+la procedencia incremental busca «el último informe de esta sesión». Las
+ejecuciones sin sesión única (un año completo, todo el histórico) conservan el
+informe en la raíz de la etapa, y esos informes **no** cuentan como procedencia
+de ninguna sesión. Hasta la corrección de M4/M5, estos dos informes se escribían
+siempre en la raíz y, en `lake`, la procedencia no se registraba.
 
 Todo lo de una sesión comparte un prefijo: es la unidad de trabajo, de
 permisos y de reproceso. `bucket` y `prefix` son configurables; los nombres
@@ -1182,6 +1230,22 @@ idempotente) · `2` argumentos o configuración inválidos. Un `404` de OpenF1
 (dato inexistente en la fuente) no hace fallar M2; un 5xx/timeout sí.
 `--strict` hace que un M3 con estado `FAIL` devuelva `1`.
 
+**Compuerta M3.** M4, M5 y M6 consultan los informes de validación guardados
+antes de escribir nada. `PASS` y `WARNING` continúan; `FAIL` los bloquea (código
+`1`), y para una sesión también los bloquea la ausencia de un informe M3 que la
+cubra. Las ejecuciones de temporada o de toda la historia siguen sin exigir
+informe, pero se bloquean si lo que cubren termina en `FAIL`. `--stage plan`
+acepta además `--year` + `--meeting-key` (+ `--session-key`) para planificar
+solo esa reunión o sesión (p. ej. 2025/1276/9839).
+
+La política vive en `validation/gate.py` y la aplican también `ConsolidationRunner`,
+`FeatureRunner` y `ModelingRunner` (lanzan `ValidationGateBlocked` antes de leer o
+escribir), de modo que invocarlos directamente no la esquiva. Un informe M3
+ilegible, sin `source.filter` completo o con `year`/`meeting_key`/`session_key` que no sean enteros o `null` bloquea (no cuenta como ausente) y, si es más
+reciente, no se recurre a un `PASS` anterior. Para M6 el gate mira solo
+`modeling.years` (vacío = todas las temporadas); un historial incompleto sigue
+siendo `DEFERRED` (código 3), distinto de un `FAIL` de M3 (código 1).
+
 Con jobs por sesión, cada stage elige los registros correctos: M3 usa el
 manifest más reciente que procesó esa sesión (o combina los manifests por
 sesión si no hay una ejecución global), y M4 solo acepta reportes de
@@ -1240,8 +1304,8 @@ docker run --rm -v "$PWD/data:/app/data" \
 > Imagen construida y probada en local con Docker Engine (WSL, `linux/amd64`):
 > `--help`, `pip check`, uid 10001, rutas de configuración inexistentes
 > (código 2), configuración AWS/S3 sin red, y `copy-raw` + M3→M5 de una sesión
-> sin red con `--memory 512m --cpus 0.5`. La publicación en ECR es
-> **NO VERIFICABLE** desde el repositorio (ver
+> sin red con `--memory 512m --cpus 0.5`. La publicación en ECR (imagen `15f67cc`) está
+> **reportada y no es reproducible** desde el repositorio (ver
 > [infra/aws_status.json](infra/aws_status.json)).
 
 ### 14.8 Infraestructura como código
@@ -1249,8 +1313,9 @@ docker run --rm -v "$PWD/data:/app/data" \
 La infraestructura base (S3, Lambda de disponibilidad de OpenF1, EventBridge,
 Step Functions, SNS, CloudWatch, ECR, IAM) está definida con AWS SAM en
 [infra/](infra/README.md). `infra/aws_status.json` es la fuente de verdad
-versionada: el estado de despliegue y de pruebas en AWS real permanece
-**NO VERIFICABLE** sin comprobación humana. La Fase 1B define M2–M6 como
+versionada: el despliegue en `dev` figura como desplegado parcialmente (reportado,
+sin M7, no reproducible desde el repositorio) y las pruebas en AWS real permanecen
+**NO VERIFICABLES** hasta ejecutar M2–M6 con la imagen vigente. La Fase 1B define M2–M6 como
 tareas Fargate endurecidas (raíz de solo lectura, sin capacidades Linux,
 usuario 10001, imagen fijada por digest) orquestadas por Step Functions.
 
@@ -1270,7 +1335,45 @@ CloudWatch Logs + alarmas                            IAM role por tarea (mínimo
 Glue Data Catalog / Athena (opcional, partition projection)
 ```
 
-## 15. Ejecutar tests
+## 15. Modelo de carrera (M7): pronóstico en carrera desde la vuelta *k*
+
+Dado todo lo observado hasta el final de la vuelta *k*, el modelo entrega la
+matriz N×N `P[i, j] = Pr(piloto i termina j-ésimo)` más `Pr(DNF)` por piloto. Los
+coches retirados ocupan las últimas posiciones, así que la matriz es doblemente
+estocástica por construcción. La especificación académica y de contratos
+unificados (en paridad con el resto de M7) vive en [M07_RACE_MODEL.md](M07_RACE_MODEL.md);
+la matemática, en `docs/f1-model-math.md`; el alcance, en `docs/f1-model-scope.md`;
+la especificación técnica concisa, en `docs/m7-model-spec.md`.
+
+| Módulo (`race_model/`) | Qué hace |
+|---|---|
+| `racedata` | Lee una carrera del raw (local o S3) o en vivo de OpenF1; `truncate_at_lap` es la guarda anti-leakage: corta todo después de que el líder completa la vuelta *k* y elimina el resultado oficial |
+| `regime` | Vuelta a vuelta: verde / SC / VSC / bandera roja desde `race_control` |
+| `pace` | Nivel 1: vueltas limpias, ritmo θ̂ por carrera (ridge, SE por covarianza, AR(1)), degradación por compuesto |
+| `season` | Nivel 2: forma de coche y piloto entre carreras (Kalman, ρ ≡ 1) + clasificación como medición |
+| `events` | Riesgos de SC/VSC/roja y de abandono por vuelta (pooling por circuito), pérdida en boxes, momento de parada |
+| `forecast` | Posterior del ritmo con las vueltas 1..*k* y Monte Carlo vectorizado → matriz |
+| `scoring`, `baselines` | RPS, log-loss por pares, calibración; baselines "orden persiste + parada" y matriz de transición |
+| `contracts` | Procedencia y `input_fingerprint`, `manifest.json` + `PUBLISHED` (SHA-256), `generalization_diagnosis`, interpretabilidad estructural, reporte `.md`, validación de contrato de serving y MLflow perezoso |
+| `artifact`, `runner` | Versiones inmutables en `models/m7/`, puntero `latest.json`, etapas `m7-*` y `verify-m7` |
+| `lambda_handler` | Entrada de la Lambda de pronóstico (bajo demanda o en vivo) con validación de contrato |
+
+```bash
+python -m f1_race_intelligence --stage m7-train,m7-evaluate --promote                  # entrenar y promover si supera al baseline
+python -m f1_race_intelligence --stage m7-train,m7-evaluate --promote --log-mlflow     # igual, registrando también en MLflow local
+python -m f1_race_intelligence --stage verify-m7                                       # verificar SHA-256 (PUBLISHED + manifest.json)
+python -m f1_race_intelligence --stage m7-forecast --year 2025 --session-key 9998 --lap 30
+python -m f1_race_intelligence --stage m7-update                                       # tras cada GP: estado de temporada al día
+```
+
+Split por fechas fijas: 2023–24 entrenamiento; 2025 hasta Spa validación; de
+Budapest a Abu Dabi test. **El test está sellado** (`race_model.test_sealed`):
+ninguna etapa lee sus carreras, salvo `m7-evaluate --split test --unseal-test`,
+que queda registrado en `test_ledger.json` y se rechaza una segunda vez. Las
+iteraciones del modelo se registran en `docs/m7-experiments.md`. Despliegue y mantenimiento en AWS: `infra/README.md`, sección
+"Modelo de carrera (M7)".
+
+## 16. Ejecutar tests
 
 ```bash
 # Unit tests (sin red, con mocks) — se ejecutan por defecto
@@ -1310,7 +1413,7 @@ lineal (`test_integral_flow`) como el flujo Deep Learning
 (`test_integral_dl_flow` con `--model-type mlp` cuando está instalado el extra
 `dl`). Esa demostración no forma parte de la suite por defecto.
 
-## 16. Limitaciones actuales
+## 17. Limitaciones actuales
 
 - No hay modelos de datos tipados para las respuestas de OpenF1 (se
   devuelven como `list`/`dict` crudos).
@@ -1319,8 +1422,9 @@ lineal (`test_integral_flow`) como el flujo Deep Learning
 - La extracción respeta el límite de OpenF1 por cliente: varios jobs M2 en
   paralelo comparten ese límite, así que M2 no escala con más contenedores.
 - `car_data` genera volúmenes grandes (~36k filas por piloto por carrera).
-- **El despliegue AWS es NO VERIFICABLE** según
-  [infra/aws_status.json](infra/aws_status.json); el backend S3 se ha probado
+- **El despliegue AWS está reportado y no es reproducible desde el repositorio**
+  (desplegado parcialmente, sin M7), según [infra/aws_status.json](infra/aws_status.json);
+  las pruebas funcionales en AWS real son **NO VERIFICABLES**. El backend S3 se ha probado
   contra un cliente simulado.
 - CI con GitHub Actions (`.github/workflows/ci.yml`): en pull requests y
   pushes a `master`, revisa espacios en blanco, ejecuta
@@ -1328,9 +1432,11 @@ lineal (`test_integral_flow`) como el flujo Deep Learning
   `requirements/dl-lock.txt`) en Ubuntu y Windows, comprueba el aislamiento del
   runtime base sin `mlflow` ni `torch` (`base-runtime`) y compara los hashes de
   M6 entre ambos. No ejecuta `cfn-lint` ni `sam validate`, no construye la
-  imagen y no despliega (sin CD).
+  imagen y no despliega (sin CD). El workflow está configurado en `master` y su
+  estado en verde se reporta en el informe de cierre; el repositorio no contiene
+  el estado del proveedor CI.
 
-## 17. Licencia y uso de datos
+## 18. Licencia y uso de datos
 
 Este proyecto consume la API pública [OpenF1](https://openf1.org/), cuyos
 términos de uso la destinan a fines educativos, proyectos personales de
@@ -1339,7 +1445,7 @@ Maestría en Ciencia de Datos y Analítica. No se distribuyen ni republican
 los datos crudos obtenidos de OpenF1 fuera de este repositorio; los archivos
 bajo `data/raw/` están excluidos de control de versiones (ver `.gitignore`).
 
-## 18. Próximos pasos (fuera del alcance de esta etapa)
+## 19. Próximos pasos (fuera del alcance de esta etapa)
 
 Ya implementado y demostrado **localmente** (con datos sintéticos): features
 (M5), dataset de modelado (M6), entrenamiento con MLflow en M7
@@ -1356,23 +1462,52 @@ temporadas y protección de M6. Queda pendiente:
   [M07_DEEP_LEARNING.md](M07_DEEP_LEARNING.md#protocolo-de-cierre-con-datos-reales-para-la-sustentación));
   explorar arquitecturas adicionales solo si el análisis con datos reales lo
   justifica (LSTM/GRU y métodos secuenciales siguen fuera de alcance).
+
 - Validación de la infraestructura AWS en una cuenta real (despliegue
-  controlado, IAM y S3 reales, Step Functions, alarmas y SNS); hoy solo está
-  validada estáticamente y por simulación.
-- Construir y publicar la imagen Docker en ECR y registrar su digest.
-- Una arquitectura AWS para M7 (MLflow remoto en lugar de SQLite local;
-  eventual ejecución batch en ECS Fargate CPU o SageMaker si la escala lo
-  requiere) y para servir M8 desplegado.
-- Integración de R1–R3 en `master`, ya con auditoría independiente aprobada
-  (ver la visión general); la validación en AWS real sigue pendiente.
+  controlado, IAM y S3 reales, Step Functions, alarmas y SNS). Existe un
+  despliegue en `dev` reportado, con el runtime `800931b` en la Task
+  Definition revisión 2. Se realizaron pruebas manuales en Fargate con
+  Abu Dabi 2025 (`2025/1276/9839`): M2 completó la extracción de los
+  11 endpoints, M3 obtuvo `WARNING` sin errores y M4 generó el Parquet
+  de consolidación. Sin embargo, M4 no registró correctamente su
+  procedencia incremental, por lo que M5 y M6 siguen pendientes.
+  La ejecución manual no valida la orquestación de Step Functions.
+  Además, el ASL actual no bloquea M4–M6 ante un M3 `FAIL` y el planner
+  todavía no permite limitar una ejecución a una sesión específica.
+  La corrección de procedencia M4/M5 está integrada en `master` (`f7bd906`,
+  merge `52e1147`). La incorporación de esa corrección en la imagen publicada
+  `15f67cc` y cualquier necesidad de construir otra imagen quedan por verificar.
+
+- Imagen Docker en ECR: `15f67cc` está reportada como publicada y desplegada
+  en `dev`, fijada por digest en la Task Definition revisión 3 (digest: ver
+  informe de cierre). La imagen anterior `800931b` tiene el digest
+  `sha256:8e0f4dfac71aeb1a8a6d9c565395354b2ed9c6b4869b744a7bd7c64eee9fba47`.
+  Su escaneo terminó con **15 HIGH, 25 MEDIUM y 5 LOW**.
+  La necesidad de construir y publicar una nueva imagen por la corrección de
+  procedencia incremental M4/M5 queda por verificar. Cada publicación
+  debe registrar su digest y resultado del escaneo de vulnerabilidades.
+
+- Una arquitectura AWS para M7 (MLflow remoto en lugar de SQLite local)
+  y para servir M8 desplegado. La plantilla actualmente desplegada no
+  incluye los recursos de infraestructura de M7. MLflow utiliza SQLite
+  local, PyTorch entrena en CPU local (sin SageMaker) y el serving
+  continúa siendo un prototipo local. La futura ejecución batch podrá
+  evaluarse en ECS Fargate CPU o SageMaker si la escala lo requiere.
+
+- Integración de R1–R3 en `master`, ya con auditoría independiente
+  aprobada (ver la visión general). La validación funcional en AWS
+  es parcial: existen pruebas manuales M2–M4 con la imagen vigente,
+  pero faltan M5–M6 y la ejecución end-to-end mediante Step Functions.
+
 - Medir la duración real de una temporada y del plan sobre el histórico
   completo, y definir una política de refresco de datos de OpenF1.
+
 - CI/CD y despliegue automatizado.
 - Dashboard de negocio y monitoreo de drift del modelo.
 
 ---
 
-## 19. Prototipo de serving (M8)
+## 20. Prototipo de serving (M8)
 
 > Prototipo **local**. No entrena modelos ni despliega en AWS/SageMaker. M7
 > ya registra modelos localmente (`linear_regression` y MLP tabular PyTorch en

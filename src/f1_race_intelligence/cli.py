@@ -14,8 +14,15 @@ Stages: ``plan`` (list the session work units of a season), ``m2`` extraction,
 ``m3`` validation, ``m4`` consolidation, ``m5`` features, ``m6`` modelling
 datasets, ``verify-m6`` (verify a saved M6 report and its artifacts), ``m7``
 training and evaluation from a verified M6 report, ``m7-compare`` (controlled
-experimental comparison of MLP configurations on a verified M6 report), and
-``copy-raw`` (copy already-extracted raw data between stores).
+experimental comparison of MLP configurations on a verified M6 report),
+``copy-raw`` (copy already-extracted raw data between stores), and the
+in-race position model: ``m7-train``, ``m7-evaluate`` (``--split``,
+``--promote``), ``m7-update`` and ``m7-forecast`` (``--session-key``,
+``--lap``, ``--source``)::
+
+    python -m f1_race_intelligence --stage m7-train,m7-evaluate --promote
+    python -m f1_race_intelligence --stage m7-forecast --year 2025 --session-key 9998 --lap 30
+
 Several stages run in order when given as a comma-separated list; the first
 failure stops the chain.
 
@@ -57,7 +64,10 @@ EXIT_USAGE = 2
 # Distinct from 0 so an orchestrator cannot report the history as complete.
 EXIT_DEFERRED = 3
 
-STAGES = ("plan", "m2", "m3", "m4", "m5", "m6", "verify-m6", "m7", "m7-compare", "copy-raw")
+STAGES = (
+    "plan", "m2", "m3", "m4", "m5", "m6", "verify-m6", "m7", "m7-compare", "copy-raw",
+    "m7-train", "m7-evaluate", "m7-update", "m7-forecast", "verify-m7",
+)
 
 
 @dataclass
@@ -145,6 +155,21 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="m7-compare only: register the validation-selected winning MLP in MLflow Model Registry",
     )
+
+    model = parser.add_argument_group("race model (m7-*)")
+    model.add_argument("--lap", type=int, help="m7-forecast: forecast from the end of this lap (default: latest)")
+    model.add_argument("--total-laps", type=int, help="m7-forecast: race distance, when the circuit is new")
+    model.add_argument("--source", choices=["raw", "live"], default="raw", help="m7-forecast: raw tree or live OpenF1")
+    model.add_argument("--model-version", help="m7-evaluate/m7-forecast: a version instead of the newest/promoted one")
+    model.add_argument("--split", choices=["validation", "test"], default="validation", help="m7-evaluate: races to score")
+    model.add_argument("--promote", action="store_true", help="m7-evaluate: make the version 'latest' if it beats the baseline")
+    model.add_argument("--scenarios", type=int, help="m7-evaluate: Monte Carlo draws per forecast")
+    model.add_argument("--unseal-test", action="store_true",
+                       help="m7-evaluate --split test: the final, recorded look at the sealed test races")
+    model.add_argument("--allow-repeat-test", action="store_true",
+                       help="m7-evaluate --split test: allow a second look (the ledger counts it)")
+    model.add_argument("--log-mlflow", action="store_true",
+                       help="m7-evaluate: log metrics, reports and pyfunc artifact to local MLflow (requires training extra)")
 
     storage = parser.add_argument_group("storage")
     storage.add_argument("--storage-backend", choices=["local", "s3"])
@@ -243,8 +268,18 @@ def run_plan(ctx: RunContext) -> StageOutcome:
     years = [ctx.scope.year] if ctx.scope.year is not None else None
     client = ctx.client_factory(ctx.settings)
     with HistoricalExtractionPipeline(ctx.settings, client=client, store=ctx.output_store) as pipeline:
-        units = pipeline.plan(years, refresh_catalogs=ctx.args.refresh_catalogs)
+        units = pipeline.plan(
+            years,
+            refresh_catalogs=ctx.args.refresh_catalogs,
+            meeting_key=ctx.scope.meeting_key,
+            session_key=ctx.scope.session_key,
+        )
         plan = {"sessions": units, "decisions": pipeline.plan_decisions}
+    if not ctx.scope.is_empty and ctx.scope.meeting_key is not None and not pipeline.plan_decisions:
+        return StageOutcome(
+            ok=False,
+            reason=f"the requested scope {ctx.scope.log_fields()} matches no configured session in the catalogue",
+        )
 
     if ctx.args.plan_output:
         location = write_plan(ctx.args.plan_output, plan, ctx.settings.storage)
@@ -346,10 +381,34 @@ def run_m3(ctx: RunContext) -> StageOutcome:
     )
 
 
+def m3_gate_outcome(
+    ctx: RunContext,
+    stage: str,
+    scope: SessionScope,
+    years: Optional[Sequence[int]] = None,
+    report_path: Optional[str] = None,
+) -> Optional[StageOutcome]:
+    """A failed outcome when the stored M3 verdict forbids ``stage``.
+
+    The runners enforce the same policy (``validation.gate``) themselves; this early
+    check only keeps the CLI from capturing stage inputs, or reading anything else, first.
+    """
+    from f1_race_intelligence.validation.gate import check_validation_gate
+
+    reason = check_validation_gate(ctx.input_store, ctx.settings, scope, years=years, report_path=report_path)
+    if reason is None:
+        return None
+    logger.error("m3_gate_blocked", extra={"stage": stage, "reason": reason})
+    return StageOutcome(ok=False, reason=f"M3 gate blocks {stage}: {reason}")
+
+
 def run_m4(ctx: RunContext) -> StageOutcome:
     from f1_race_intelligence.consolidation.runner import ConsolidationRunner
     from f1_race_intelligence.pipelines.incremental import capture_stage_inputs, record_stage_provenance
 
+    blocked = m3_gate_outcome(ctx, "m4", ctx.scope, report_path=ctx.settings.consolidation.validation_path)
+    if blocked is not None:
+        return blocked
     stage_inputs, capture_reason = (
         capture_stage_inputs(ctx.output_store, ctx.settings, ctx.scope, "m4")
         if ctx.scope.is_session
@@ -386,6 +445,9 @@ def run_m5(ctx: RunContext) -> StageOutcome:
     from f1_race_intelligence.features.runner import FeatureRunner
     from f1_race_intelligence.pipelines.incremental import capture_stage_inputs, record_session_completion, record_stage_provenance
 
+    blocked = m3_gate_outcome(ctx, "m5", ctx.scope)
+    if blocked is not None:
+        return blocked
     stage_inputs, capture_reason = (
         capture_stage_inputs(ctx.output_store, ctx.settings, ctx.scope, "m5")
         if ctx.scope.is_session
@@ -433,6 +495,11 @@ def run_m6(ctx: RunContext) -> StageOutcome:
 
     if not ctx.scope.is_empty:
         logger.warning("m6_ignores_scope", extra={"reason": "the split needs the whole history; use modeling.years"})
+    from f1_race_intelligence.validation.gate import modeling_gate_years
+
+    blocked = m3_gate_outcome(ctx, "m6", SessionScope(), modeling_gate_years(ctx.settings))
+    if blocked is not None:
+        return blocked
     if ctx.args.require_complete_history:
         from f1_race_intelligence.pipelines.incremental import history_completeness
 
@@ -519,7 +586,66 @@ def run_copy_raw(ctx: RunContext) -> StageOutcome:
     )
 
 
+def _race_model(ctx: RunContext) -> Any:
+    from f1_race_intelligence.race_model.runner import RaceModelRunner
+
+    return RaceModelRunner(
+        ctx.settings,
+        ctx.input_store,
+        ctx.output_store,
+        client_factory=lambda: ctx.client_factory(ctx.settings),
+    )
+
+
+def _outcome(result: Any) -> StageOutcome:
+    return StageOutcome(ok=result.ok, summary=result.summary, reason=result.reason)
+
+
+def run_m7_train(ctx: RunContext) -> StageOutcome:
+    return _outcome(_race_model(ctx).train())
+
+
+def run_m7_evaluate(ctx: RunContext) -> StageOutcome:
+    args = ctx.args
+    return _outcome(
+        _race_model(ctx).evaluate(
+            version=args.model_version, split=args.split, promote=args.promote, scenarios=args.scenarios,
+            unseal_test=args.unseal_test, allow_repeat_test=args.allow_repeat_test,
+            log_mlflow=bool(args.log_mlflow or ctx.settings.race_model.log_mlflow),
+        )
+    )
+
+
+def run_verify_m7(ctx: RunContext) -> StageOutcome:
+    return _outcome(_race_model(ctx).verify(version=ctx.args.model_version))
+
+
+def run_m7_update(ctx: RunContext) -> StageOutcome:
+    return _outcome(_race_model(ctx).update())
+
+
+def run_m7_forecast(ctx: RunContext) -> StageOutcome:
+    args = ctx.args
+    if ctx.scope.session_key is None:
+        return StageOutcome(ok=False, reason="m7-forecast needs --session-key")
+    return _outcome(
+        _race_model(ctx).forecast(
+            ctx.scope.session_key,
+            lap=args.lap,
+            source=args.source,
+            version=args.model_version,
+            total_laps=args.total_laps,
+            year=ctx.scope.year,
+        )
+    )
+
+
 STAGE_RUNNERS: Dict[str, Callable[[RunContext], StageOutcome]] = {
+    "m7-train": run_m7_train,
+    "m7-evaluate": run_m7_evaluate,
+    "m7-update": run_m7_update,
+    "m7-forecast": run_m7_forecast,
+    "verify-m7": run_verify_m7,
     "plan": run_plan,
     "m2": run_m2,
     "m3": run_m3,
@@ -634,8 +760,15 @@ def main(
             raise ValueError("--registered-model-name is only valid with --stage m7 or m7-compare")
         if args.register_best and "m7-compare" not in stages:
             raise ValueError("--register-best is only valid with --stage m7-compare")
+        if args.log_mlflow and "m7-evaluate" not in stages:
+            raise ValueError("--log-mlflow is only valid with --stage m7-evaluate")
         if "m2" in stages and args.session_key is not None and args.year is None:
             raise ValueError("m2 for one session needs --year as well as --session-key")
+        if "plan" in stages and (args.meeting_key is not None or args.session_key is not None):
+            if args.year is None or args.meeting_key is None:
+                raise ValueError("plan for a meeting or session needs --year and --meeting-key (and --session-key for one session)")
+            if len(stages) != 1:
+                raise ValueError("plan with --meeting-key/--session-key must run alone")
         if args.plan_output:
             parse_plan_destination(args.plan_output)  # fail before any OpenF1 call
         settings = load_settings(args.config, overrides=settings_overrides(args))

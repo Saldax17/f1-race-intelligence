@@ -147,17 +147,48 @@ def _plan_car_data(context: SessionContext) -> Iterator[ExtractionUnit]:
         )
 
 
+def _plan_location(context: SessionContext) -> Iterator[ExtractionUnit]:
+    """Car position on track (x, y, z) has car_data's volume: one file per driver too."""
+    for driver_number in _driver_numbers(context):
+        yield ExtractionUnit(
+            parameters={**context.partition, "driver_number": driver_number},
+            file_name=f"driver_{driver_number}.json",
+            fetch=partial(
+                context.client.get_location,
+                session_key=context.session_key,
+                driver_number=driver_number,
+            ),
+        )
+
+
+def _plan_starting_grid(context: SessionContext) -> Iterator[ExtractionUnit]:
+    """The grid is keyed by meeting: a race ``session_key`` returns 404.
+
+    The file is stored with the race session it belongs to, so a reader of one
+    race finds everything about it under a single prefix. On sprint weekends
+    the meeting returns two grids; readers keep the ``Qualifying`` session's.
+    """
+    yield ExtractionUnit(
+        parameters=context.partition,
+        file_name=f"session_{context.session_key}.json",
+        fetch=partial(context.client.get_starting_grid, meeting_key=context.meeting_key),
+    )
+
+
 # The single source of truth for which endpoint names are valid in config.
 ENDPOINT_PLANNERS: Dict[str, EndpointPlanner] = {
     "drivers": _session_scoped("get_drivers"),
     "laps": _session_scoped("get_laps"),
     "car_data": _plan_car_data,
+    "location": _plan_location,
     "position": _session_scoped("get_positions"),
     "intervals": _session_scoped("get_intervals"),
     "stints": _session_scoped("get_stints"),
     "pit": _session_scoped("get_pit"),
     "weather": _session_scoped("get_weather"),
     "race_control": _session_scoped("get_race_control"),
+    "session_result": _session_scoped("get_session_result"),
+    "starting_grid": _plan_starting_grid,
 }
 
 
@@ -322,8 +353,15 @@ class HistoricalExtractionPipeline:
         years: Optional[Sequence[int]] = None,
         *,
         refresh_catalogs: bool = False,
+        meeting_key: Optional[int] = None,
+        session_key: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """List the sessions a run would extract, one work unit per session.
+
+        ``meeting_key`` and ``session_key`` narrow the plan exclusively to that
+        meeting or session (``years`` must then name the season); sessions
+        outside it are neither planned nor recorded as decisions. Without them
+        every meeting and session of ``years`` is planned, as before.
 
         Existing meetings and sessions catalogues are reused. Pass
         ``refresh_catalogs=True`` only when upstream metadata must be refreshed;
@@ -342,6 +380,11 @@ class HistoricalExtractionPipeline:
             config={**self._config_snapshot(), "years": years, "scope": {"mode": "plan"}},
         )
 
+        only_meeting, only_session = meeting_key, session_key
+        if only_session is not None and only_meeting is None:
+            raise ValueError("a session-scoped plan needs meeting_key as well as session_key")
+        if (only_meeting is not None or only_session is not None) and len(years) != 1:
+            raise ValueError("a meeting- or session-scoped plan needs exactly one year")
         units: List[Dict[str, Any]] = []
         decisions: List[Dict[str, Any]] = []
         for year in years:
@@ -351,7 +394,7 @@ class HistoricalExtractionPipeline:
             )
             for meeting in self.discover_meetings(year, manifest, refresh=refresh_year):
                 meeting_key = meeting.get("meeting_key")
-                if meeting_key is None:
+                if meeting_key is None or (only_meeting is not None and meeting_key != only_meeting):
                     continue
                 manifest.record_meeting(meeting_key)
                 session_parameters = {"year": year, "meeting_key": meeting_key}
@@ -362,7 +405,9 @@ class HistoricalExtractionPipeline:
                 for session in self.filter_sessions(
                     self.discover_sessions(year, meeting_key, manifest, refresh=refresh_sessions)
                 ):
-                    if session.get("session_key") is None:
+                    if session.get("session_key") is None or (
+                        only_session is not None and session["session_key"] != only_session
+                    ):
                         continue
                     scope = SessionScope(
                         year=year,

@@ -33,6 +33,7 @@ from f1_race_intelligence.storage.backends.base import key_name
 from f1_race_intelligence.storage.layout import Layer
 from f1_race_intelligence.storage.raw_catalog import RawDataCatalog
 from f1_race_intelligence.storage.store import DataStore
+from f1_race_intelligence.validation.gate import enforce_validation_gate
 from f1_race_intelligence.utils.logging import configure_logging, get_logger
 
 logger = get_logger(__name__)
@@ -84,7 +85,12 @@ class ConsolidationRunner:
         )
 
     def run(self) -> ConsolidationReport:
-        """Consolidate every selected session and return the run's report."""
+        """Consolidate every selected session and return the run's report.
+
+        Raises:
+            ValidationGateBlocked: M3 does not allow this scope (checked before any artifact is read or written).
+        """
+        enforce_validation_gate(self._store, self._settings, self._scope, report_path=self._config.validation_path)
         report = ConsolidationReport(
             pipeline_name=PIPELINE_NAME,
             pipeline_version=PIPELINE_VERSION,
@@ -137,7 +143,13 @@ class ConsolidationRunner:
 
     def _save_report(self, report: ConsolidationReport):
         root = self._output_store.root(Layer.CONSOLIDATION_REPORTS, self._config.report_path)
-        return save_report(report, root, backend=self._output_store.backend)
+        # A session-scoped run files its report under that session, like the extraction
+        # manifest and the validation report: the incremental provenance lookup lists exactly
+        # this prefix. Runs broader than one session (and the legacy layout) keep the root.
+        directory = self._output_store.layout.records_prefix(
+            root, year=self._scope.year, session_key=self._scope.session_key
+        )
+        return save_report(report, directory, backend=self._output_store.backend)
 
     def _consolidate_session(self, session_key: int, report: ConsolidationReport) -> None:
         backend = self._output_store.backend

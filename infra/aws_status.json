@@ -29,14 +29,36 @@
       ]
     },
     "deployment": {
-      "status": "NO VERIFICABLE",
-      "evidence": [],
-      "reason": "No se consultó AWS ni se recibió evidencia humana verificable en esta implementación."
+      "status": "DESPLEGADO PARCIALMENTE",
+      "closure_report": {
+        "image_tag": "15f67cc",
+        "image_digest": "ver informe de cierre",
+        "previous_image": {
+          "tag": "800931b",
+          "digest": "sha256:8e0f4dfac71aeb1a8a6d9c565395354b2ed9c6b4869b744a7bd7c64eee9fba47",
+          "ecr_scan": "15 HIGH, 25 MEDIUM, 5 LOW"
+        },
+        "ecr_scan": "1 MEDIUM, 0 HIGH, 0 CRITICAL",
+        "task_definition_revision": 3,
+        "state_machine_states": 34,
+        "m3_strict": true,
+        "PipelineEnabled": false,
+        "calendar": "DISABLED",
+        "status_verified_at": "2026-11-30",
+        "verification_context": "Verificado tras la ventana de demo",
+        "pyarrow": "25.0.1 personalizado sin ZSTD; Snappy y gzip habilitados; lz4, brotli, bz2 y zstd fuera por diseño",
+        "provenance": "Reportado en el informe de cierre; no reproducible desde el repositorio"
+      },
+      "evidence": [
+        "infra/README.md (sección «Despliegue de la imagen 800931b (2026-11-22)»)",
+        "infra/README.md (sección «Despliegue de la corrección de meeting_key (2026-11-21)»)"
+      ],
+      "reason": "Verificado con la AWS CLI y evidencia humana el 2026-11-22: stack f1-race-intelligence-dev en UPDATE_COMPLETE, task definition revisión 2 ACTIVE con la imagen 800931b (digest sha256:8e0f4dfac71aeb1a8a6d9c565395354b2ed9c6b4869b744a7bd7c64eee9fba47), state machine ACTIVE que la referencia, PipelineEnabled=false y calendario DISABLED. Lo desplegado es la plantilla anterior a M7 (44 recursos, 13 parámetros: infraestructura base y Fase 1B). M7 NO está desplegado: los recursos que master añade no forman parte del stack. Las mediciones no se pueden reproducir desde el repositorio."
     },
     "real_environment_test": {
       "status": "NO VERIFICABLE",
       "evidence": [],
-      "reason": "No se ejecutaron pruebas contra un entorno AWS real."
+      "reason": "M2-M6 no se han ejecutado con la imagen vigente (800931b): no hay ninguna tarea ECS ni ejecución de la state machine posterior al despliegue. El smoke sintético del 2026-11-21 (copy-raw y M3-M5 en Fargate, task definition revisión 1, imagen 3d3b4e6) consta en infra/README.md como medido con la AWS CLI y no es reproducible desde el repositorio; no cubre M2, M6, la state machine ni la imagen vigente."
     }
   }
 }

@@ -2,8 +2,10 @@
 
 > **Estado:** `aws_status.json` es la fuente única de verdad versionada. La
 > arquitectura y su código están definidos, y la validación local está
-> registrada allí. El estado de despliegue y las pruebas en AWS real son
-> **NO VERIFICABLES** en ausencia de comprobación humana; este documento no
+> registrada allí. El runtime desplegado en `dev` (sin M7) se verificó con evidencia
+> humana el 2026-11-22 (ver «Despliegue de la imagen `800931b`»); las pruebas
+> funcionales en AWS real de M2–M6 con la imagen vigente siguen
+> **NO VERIFICABLES** hasta que se ejecuten; este documento no
 > reemplaza esa evidencia. No entrena ni publica modelos (sin M7, sin SageMaker).
 
 ## Estructura
@@ -314,6 +316,13 @@ disponibilidad; un inicio manual añade `extraction_years` (cadena, p. ej.
 {"available": true, "extraction_years": "2024"}
 ```
 
+Para una ejecución de **una sola sesión** se añaden los tres números juntos
+(`{"available": true, "year": 2025, "meeting_key": 1276, "session_key": 9839}`);
+`ResolveSessionScope` pasa `--year/--meeting-key/--session-key` a `PlanSessions`.
+Una combinación parcial, no numérica o con decimales (`2025.5`) termina en
+`InvalidSessionScope` sin lanzar tareas: `FormatSessionScope` + `IsSessionScopeIntegral`
+rechazan un valor cuyo texto contiene `.` o exponente (`e`/`E`) antes de `PlanSessions`. Sin esos campos el plan cubre todas las sesiones, como antes.
+
 `ResolveExtractionScope` copia ese valor a `$.scope.value` (si falta, usa el
 parámetro de pila `ExtractionYears`, vacío por defecto = las temporadas de
 `configs/config.yaml`; cualquier valor que no sea una cadena termina en
@@ -370,13 +379,43 @@ que ninguna tarea depende del disco de otra.
 |---|---|---|---|
 | `PlanSessions` | `--stage plan --plan-output s3://<bucket>/manifests/plan/<ejecución>.json` | Catálogos guardados; OpenF1 solo si faltan o requieren refresco (`meetings`, `sessions`) | `raw/…/endpoint=meetings|sessions/`, `manifests/extraction/`, decisiones del plan |
 | `M2_Extraction` | `--stage m2 --year Y --meeting-key M --session-key S` | OpenF1 | `raw/year=Y/meeting=M/session=S/…`, `manifests/extraction/year=Y/session=S/` |
-| `M3_Validation` | `--stage m3 --year Y --session-key S` | `raw/`, `manifests/extraction/` | `validated/year=Y/session=S/` |
-| `M4_Consolidation` | `--stage m4 --year Y --session-key S` | `raw/`, `validated/` | `consolidated/year=Y/session=S/`, `manifests/consolidation/` |
-| `M5_Features` | `--stage m5 --year Y --session-key S` | `consolidated/` | `features/year=Y/session=S/`, `manifests/features/` |
+| `M3_Validation` | `--stage m3 --year Y --meeting-key M --session-key S` | `raw/`, `manifests/extraction/` | `validated/year=Y/session=S/` |
+| `M4_Consolidation` | `--stage m4 --year Y --meeting-key M --session-key S` | `raw/`, `validated/` | `consolidated/year=Y/session=S/`, `manifests/consolidation/` |
+| `M5_Features` | `--stage m5 --year Y --meeting-key M --session-key S` | `consolidated/` | `features/year=Y/session=S/`, `manifests/features/` |
 | `M6_ModelingDataset` | `--stage m6` | `features/` | `modeling/split=…/runs/<run_id>/`, `modeling/preprocessing/runs/<run_id>/`, `manifests/modeling/` |
 
 Las pruebas de `tests/infra/test_state_machine.py` recorren la definición,
 generan esos comandos y los pasan por el parser real de la CLI.
+
+**Ámbito completo de sesión (`--meeting-key`).** M2, M3, M4 y M5 reciben el mismo
+`year`, `meeting_key` y `session_key`, tomados de la unidad de trabajo del plan
+(`$.session.*`, la que el Map reparte desde `manifests/plan/`). M3, M4 y M5 no
+lo recibían: sin el `meeting_key`, la CLI no puede registrar la procedencia de
+etapa ni la finalización de la sesión (R1, «session scope is incomplete», solo
+un aviso en el log), el reporte M3 queda archivado con `meeting_key` nulo y la
+búsqueda por ámbito completo no lo encuentra. Consecuencia: ninguna sesión
+procesada por la state machine podía quedar completa, el plan la reincluía en
+cada ejecución y `--require-complete-history` de M6 la veía siempre incompleta.
+
+La corrección solo **transmite el ámbito completo**. **No convierte una
+validación FAIL en una sesión completada**: la procedencia de M3 se registra
+únicamente con veredicto `PASS` o `WARNING`, y M4 y M5 exigen la de la etapa
+anterior. Con M3 en `FAIL` (por ejemplo, los `n_gear` fuera de rango de las
+sesiones reales 7953 y 9472) M3 se ejecuta con `--strict` y termina con código
+1: la iteración del Map falla, se notifica por SNS y la ejecución acaba en
+`PipelineFailed` sin lanzar M4, M5 ni M6 (invocados a mano, también se niegan).
+No se escribe `state.json` y el plan vuelve a incluir la sesión. `WARNING`
+continúa conservando la procedencia. Las reglas de M3 y el tratamiento de `n_gear`
+no se tocan.
+
+*Estado:* definido en `infra/statemachine/pipeline.asl.json`, cubierto por
+tests locales (`tests/infra/test_state_machine.py` y
+`tests/unit/test_incremental_e2e.py`, que ejecuta los comandos derivados del
+ASL con la CLI real) y **desplegado en `dev` el 2026-11-21**: la definición
+activa de la state machine ya pasa `--meeting-key` en M2–M5 (ver «Despliegue de
+la corrección de `meeting_key`»). **No se ha ejecutado la state machine** con esa
+definición, así que el registro de procedencia a través de ella sigue validado
+solo en local.
 
 **Resultado de ECS y códigos de salida (R3).** Ningún estado desreferencia
 `Containers[0].ExitCode` al terminar la tarea: el resultado completo de
@@ -459,6 +498,18 @@ la aceptación formal debe registrarla el responsable humano.
 | CVE-2026-119373, -119374, -119379 | sqlite3 3.40.1-2+deb12u2 | sin parche en Bookworm ni en Trixie | **Requieren aceptación** (3) |
 | CVE-2026-85091 | zlib 1:1.2.13.dfsg-1 | corregido solo en Trixie | **Pendiente: evidencia incompleta**; requiere aceptación mientras tanto |
 
+*Imagen `800931b` (2026-11-22).* Commit `800931b5d8011fa94ac82e0cac90805adf5f100e`,
+digest `sha256:8e0f4dfac71aeb1a8a6d9c565395354b2ed9c6b4869b744a7bd7c64eee9fba47`.
+La etiqueta `800931b` apunta a ese digest (verificado en ECR el 2026-11-22). El
+escaneo terminó `COMPLETE` con **15 HIGH, 25 MEDIUM y 5 LOW** (45); esas cifras
+las comunicó el responsable humano y no se volvieron a medir al documentarlas.
+Frente a `3d3b4e6` (15 / 25 / 6) solo cambia LOW: de 6 a 5. Solo se registran los
+resultados medidos: no se comparó hallazgo por hallazgo y no se afirma ninguna
+causa de esa diferencia. `Dockerfile` y `requirements/runtime-lock.txt` son
+idénticos entre `3d3b4e6` y `800931b` (verificado en el repositorio). La tabla de
+CVE anterior y el tratamiento de los 12 riesgos sin aceptar corresponden a
+`3d3b4e6` y **no se han revalidado** para `800931b`; la aceptación sigue pendiente.
+
 *Mitigaciones de configuración (verificadas en la imagen y en la ejecución de la
 tarea).* CVE-2026-53613 y -78410 exigen un `mount` setuid con una entrada
 `fstab` de usuario: la imagen no tiene ningún fichero setuid/setgid (el build lo
@@ -495,10 +546,17 @@ y CloudWatch Logs. Se descartó NAT Gateway y VPC endpoints de interfaz porque
 facturan por hora aunque no se ejecute nada. La VPC, subredes, tabla de rutas,
 gateway y cluster no tienen coste propio; sí lo tienen la **IPv4 pública** de
 cada tarea mientras corre, el cómputo Fargate (0,5 vCPU / 1 GB, mínimo de un
-minuto por tarea), los logs y la transferencia de datos. La conectividad real
-no se ha probado: se verifica en la primera ejecución controlada.
+minuto por tarea), los logs y la transferencia de datos. El smoke del
+2026-11-21 (ver «Validación de runtime AWS») comprobó que las tareas obtienen la
+imagen de ECR, escriben en CloudWatch Logs y leen y escriben en S3. La
+conectividad con OpenF1 no se ha probado; se verifica en la primera ejecución
+controlada.
 
 **Publicar y activar (fase posterior, con aprobación)**
+
+*Estado (2026-11-22):* los pasos 1 y 2 están hechos para la imagen `800931b`
+(ver «Despliegue de la imagen `800931b`»). El 3 (primera ejecución controlada) y
+el 4 siguen pendientes.
 
 1. Publicar la imagen y anotar su **digest de manifiesto**.
 2. Desplegar con `PipelineImageUri=<repositorio>@sha256:<digest>` (añadirlo a
@@ -515,6 +573,182 @@ no se ha probado: se verifica en la primera ejecución controlada.
    `DescribeTasks`/`StopTask` basta.
 4. Solo después, `PipelineEnabled=true`; el calendario sigue siendo una
    decisión aparte.
+
+## Validación de runtime AWS (smoke del 2026-11-21)
+
+Smoke sintético de las tareas Fargate en `dev` (`us-east-1`), ejecutado el
+2026-11-21 con autorización explícita, operación por operación. **Procedencia:**
+resultados medidos durante esa sesión con la AWS CLI y los logs de las tareas;
+no se pueden comprobar desde el repositorio (AGENTS.md §6). Los ARN completos
+contienen el ID de cuenta y no se versionan: las tareas se identifican por su ID.
+
+Alcance: una tarea por prueba, lanzadas fuera de la state machine, con datos
+**sintéticos** y un prefijo S3 aislado. No hubo llamadas a OpenF1, ni M2, ni
+ejecuciones de Step Functions.
+
+### A. Runtime de Fargate
+
+| Elemento | Resultado |
+|---|---|
+| Task definition | revisión 1 |
+| Imagen | por digest, `sha256:b4c0f5012acd02062d0bb236e99b4cd55ecc4545fe4054a35618ca0a80cd5fdf` |
+| Prueba | una tarea con el comando `--help` |
+| Resultado | exit code 0; la tarea terminó correctamente |
+| Logs | 64 eventos recibidos en CloudWatch Logs |
+| Endurecimiento observado | UID 10001, sistema de ficheros raíz de solo lectura y capacidades eliminadas |
+
+### B. S3 y procesamiento sintético
+
+| Tarea (ID) | Etapa | Resultado |
+|---|---|---|
+| `e11a42719ed045efac53cc14a1b5ce0a` | `copy-raw` | 12 archivos, 10.208 bytes, cero fallos; exit code 0 |
+| `c71137e1ebea484ba8baec2e9b72eacd` | M3, M4 y M5 en una sola tarea | exit code 0 en las tres etapas |
+
+- **M3:** 81 reglas, 78 superadas, 3 advertencias, cero errores. Conservó su
+  estado `PARTIAL` (`WARNING`).
+- **M4:** 6 filas de entrada y 6 de salida, cero pérdidas, 2 pilotos; 32.910 bytes.
+- **M5:** 6 filas, 4 con objetivo (target), 51 features; 35.608 bytes.
+
+### C. Evidencia en S3
+
+- Prefijo: `smoke-tests/fargate-synthetic/20261121-856868e1/` del bucket de datos.
+- 29 objetos, 127.361 bytes: 12 de entrada, 12 copias `raw` y 5 resultados derivados.
+- Ningún objeto fuera de ese prefijo.
+- El tamaño del resultado de M5 (35.608 bytes) coincide con el de la línea base
+  local. **No se compararon hashes ni el contenido binario de los Parquet**: la
+  coincidencia de tamaño no prueba que el contenido sea idéntico.
+- Los 29 objetos se conservan; no se borró nada.
+
+### D. Advertencias y limitaciones
+
+- `incremental_stage_provenance_not_recorded`: esperada, porque no había un
+  reporte histórico de M2 verificable.
+- `consolidating_without_validation_pass`: M4 recibió una M3 con estado `WARNING`.
+- Advertencia de NumPy por desviación cero en los datos sintéticos; no afectó a
+  los resultados.
+- No se ejecutó M2 ni hubo llamadas a OpenF1.
+- No se probó la state machine real.
+
+### E. Retirada del permiso temporal
+
+Para el smoke se añadió al rol de tarea `…-data-processing` una declaración
+`TemporarySyntheticFargateSmokeTest`: `s3:GetObject` y `s3:PutObject` solo sobre
+el prefijo temporal. Se desplegó y después se retiró mediante un change set de
+CloudFormation. Esa declaración nunca estuvo en `master` (vivió en una rama
+temporal, ya eliminada).
+
+- El change set se ejecutó tras aceptar expresamente tres cambios dependientes
+  que CloudFormation marcó como dinámicos (`PipelineStateMachineRole`,
+  `PipelineStateMachine` y `PipelineTaskDefinition`, que referencian el ARN del
+  rol). Como el rol tiene `RoleName` fijo, su ARN no cambió y solo se actualizó
+  `DataProcessingTaskRole`.
+- El simulador de políticas de identidad confirmó `implicitDeny` para
+  `GetObject` y `PutObject` en el prefijo temporal tras la retirada, y que las
+  declaraciones originales no cambiaron: `GetObject`/`PutObject` siguen
+  permitidos en las raíces operativas y `DeleteObject` sigue denegado.
+- La task definition (revisión 1) y el digest de imagen no cambiaron. La
+  definición de la state machine es idéntica byte a byte.
+- **Límites de esta verificación:** se usó el simulador de políticas de
+  identidad; no se hizo una prueba real de acceso tras la retirada ni se volvió a
+  consultar la política del bucket.
+
+### F. Estado final de AWS (al cierre del smoke, 2026-11-21)
+
+| Elemento | Estado |
+|---|---|
+| Stack `f1-race-intelligence-dev` | `UPDATE_COMPLETE` |
+| Task definition | revisión 1, `ACTIVE` |
+| Alarmas | 6 de 6 en `OK` |
+| Tareas ECS activas | 0 |
+| Ejecuciones de Step Functions nuevas | ninguna |
+| `PipelineEnabled` | `false` |
+| `AvailabilityScheduleState` | `DISABLED` |
+| Regla de calendario de EventBridge | `DISABLED` |
+
+### Probado en AWS y solo validado en local (al 2026-11-21, imagen `3d3b4e6`)
+
+| Probado en AWS (con datos sintéticos) | Solo validado en local, no probado en AWS |
+|---|---|
+| Arranque de la imagen y task definition revisión 1 en Fargate | M2 y cualquier llamada a OpenF1 |
+| Usuario 10001, raíz de solo lectura y capacidades eliminadas | `plan` y M6 (no se ejecutaron en Fargate) |
+| `copy-raw`, M3, M4 y M5 leyendo y escribiendo S3 | La state machine real: exit codes vía `runTask.sync`, `listExecutions` y el ámbito IAM de `DescribeTasks`/`StopTask` |
+| Logs en CloudWatch | Escrituras reales en las raíces operativas del rol de datos (solo se simularon con el simulador de IAM) |
+| Retirada del permiso temporal (simulador de IAM) | Activación del pipeline y del calendario |
+| Definición activa de la state machine con `--meeting-key` en M2–M5 (leída de Step Functions) | Una ejecución real de la state machine con esa definición (no se ha iniciado ninguna) |
+
+## Despliegue de la corrección de `meeting_key` (2026-11-21)
+
+**Procedencia:** medido con la AWS CLI durante el despliegue (lecturas de
+CloudFormation, Step Functions, ECS e IAM); no se puede comprobar desde el
+repositorio (AGENTS.md §6). `aws_status.json` no se modificó en esa fecha (se actualizó el 2026-11-22). Los ARN
+completos contienen el ID de cuenta y no se versionan.
+
+| Elemento | Resultado |
+|---|---|
+| Change set | `update-state-machine-meeting-key-20261121` (`d731a3d2-f46c-498c-a625-36e044a76ecd`), ejecutado el 2026-11-21 a las 20:08 hora local (UTC−5), es decir, 2026-11-22 01:08 UTC |
+| Contenido | un único cambio: `Modify` de `PipelineStateMachine`, sin reemplazo, solo `DefinitionS3Location` y sin recursos dependientes |
+| Resultado | stack `f1-race-intelligence-dev` en `UPDATE_COMPLETE`; solo `PipelineStateMachine` registró eventos de actualización |
+| Definición activa | M2, M3, M4 y M5 incluyen `--meeting-key` con `$.session.meeting_key`; sus comandos son idénticos a los del ASL de `master`. Frente a la definición anterior hay 6 diferencias (3 comandos y 3 comentarios); estados, transiciones y el comando de M6 no cambian |
+| Sin cambios | Task definition (revisión 1, la única `ACTIVE`, digest `sha256:b4c0f5012acd02062d0bb236e99b4cd55ecc4545fe4054a35618ca0a80cd5fdf`), imagen (`PipelineImageUri`), los 5 roles IAM (políticas inline, relación de confianza y ARN, comparados con una línea base tomada antes del cambio) y los 13 parámetros (`UsePreviousValue`) |
+| Siguen deshabilitados | `PipelineEnabled=false`, `AvailabilityScheduleState=DISABLED` y la regla de calendario de EventBridge `DISABLED` |
+| Actividad | 0 tareas ECS; ninguna ejecución nueva de Step Functions (la última es la del 2026-10-23); 6 de 6 alarmas en `OK` |
+
+**Cómo se aplicó.** El change set se preparó a partir de la plantilla ya
+desplegada, cambiando solo la clave `DefinitionS3Location` (el ASL corregido se
+subió como artefacto de despliegue de SAM), y no desde la plantilla completa de
+`master`, porque esta incluye M7 (ver «Pendientes abiertos», punto 2). No se usó
+`sam deploy`.
+
+**Alcance.** La definición está actualizada; no se ejecutó la state machine, no se
+iniciaron tareas ECS ni se llamó a OpenF1. Esta corrección solo transmite el
+ámbito completo de sesión: no convierte una validación `FAIL` en una sesión
+completada (ver punto 3 de «Pendientes abiertos»).
+
+## Despliegue de la imagen `800931b` (2026-11-22)
+
+**Procedencia:** medido con la AWS CLI durante el despliegue (lecturas de
+CloudFormation, ECR, ECS, Step Functions, SNS, IAM y CloudWatch); no se puede
+comprobar desde el repositorio. Los ARN completos contienen el ID
+de cuenta y no se versionan; tampoco el correo de alertas ni el detalle de las
+políticas IAM. Los resultados del escaneo y el commit de origen de la imagen los
+comunicó el responsable humano.
+
+| Elemento | Resultado |
+|---|---|
+| Change set | `update-pipeline-image-800931b-20261122-v2`, ejecutado el 2026-11-22 (≈22:00 UTC) sobre la plantilla ya desplegada (`--use-previous-template`), tipo UPDATE |
+| Parámetros | solo cambió `PipelineImageUri`; los otros 12, incluido `AlertEmail`, se conservaron con `UsePreviousValue` |
+| Contenido | exactamente dos cambios: `PipelineTaskDefinition` (`Modify`, con reemplazo) y `PipelineStateMachine` (`Modify`, sin reemplazo, por `DefinitionSubstitutions`). Sin cambios IAM, de red, bucket, alarmas, Lambdas ni recursos de M7; `AlertEmailSubscription` no figuraba |
+| Resultado | stack `f1-race-intelligence-dev` en `UPDATE_COMPLETE`, sin errores |
+| Imagen | etiqueta `800931b`, digest `sha256:8e0f4dfac71aeb1a8a6d9c565395354b2ed9c6b4869b744a7bd7c64eee9fba47` (antes `sha256:b4c0f501…5fdf`); escaneo `COMPLETE`: 15 HIGH, 25 MEDIUM, 5 LOW |
+| Task definition | **revisión 2**, `ACTIVE`, con ese digest; la revisión 1 quedó `INACTIVE`. Fuera de la imagen, las propiedades son idénticas a las de la revisión 1 (512 CPU, 1024 MB, `awsvpc`, Fargate `X86_64`, usuario, raíz de solo lectura, capacidades y logging) |
+| State machine | `f1-race-intelligence-dev-pipeline`, `ACTIVE`; su definición referencia la revisión 2 y ya no la 1 (la definición ASL es la del 2026-11-21, con `--meeting-key`) |
+| Alertas | `AlertEmailSubscription` conservada con la misma `PhysicalResourceId`; `PendingConfirmation=false` en SNS |
+| IAM | los 5 roles sin cambios (relación de confianza, políticas inline y adjuntas idénticas a la línea base previa) |
+| Siguen deshabilitados | `PipelineEnabled=false`, `AvailabilityScheduleState=DISABLED` y la regla de calendario de EventBridge `DISABLED` |
+| Actividad | 6 de 6 alarmas en `OK`; 0 tareas ECS; ninguna ejecución nueva de Step Functions (la última es la del 2026-10-23) |
+
+**Alcance.** Se actualizó el runtime (imagen, task definition y referencia de la
+state machine). **No se ejecutó M2–M6 con esta imagen**: no se lanzó ninguna tarea
+ECS ni la state machine, no se llamó a OpenF1 y no se activó el pipeline ni el
+calendario. El smoke sintético del 2026-11-21 («Validación de runtime AWS») se
+hizo con la revisión 1 y la imagen `3d3b4e6`, y por tanto **no es evidencia de
+`800931b`**. La plantilla desplegada es la anterior a M7 (ver «Pendientes
+abiertos», punto 2): M7 no está desplegado.
+
+**Código nuevo sin probar en Fargate.** `800931b` desciende de `3d3b4e6` y entre
+ambos hay 40 archivos cambiados, entre ellos el PR #22 (`git diff --stat`,
+verificado en el repositorio). Que esa imagen arranque y ejecute M2–M6 en Fargate
+está sin probar; se verifica en la primera ejecución controlada («Publicar y
+activar», paso 3).
+
+**Lección sobre los change sets.** Un primer change set
+(`update-pipeline-image-800931b-20261122`) omitió `AlertEmail` de los parámetros:
+el valor tomó el `Default` vacío, `HasAlertEmail` pasó a falso y CloudFormation
+planificó eliminar `AlertEmailSubscription`. Nunca se ejecutó y se eliminó. Al
+crear un change set sobre la plantilla desplegada hay que pasar los 13 parámetros,
+con `UsePreviousValue=true` en los que no cambian, y revisar con
+`describe-change-set --include-property-values` que la lista de cambios sea
+exactamente la esperada antes de ejecutarlo.
 
 ## Validar (sin tocar AWS)
 
@@ -587,7 +821,15 @@ else
     --build-arg F1_GIT_COMMIT="$(git rev-parse HEAD)" \
     --build-arg F1_GIT_DIRTY=false \
     -t "$REPO:$TAG" . &&
-  docker push "$REPO:$TAG"
+  docker push "$REPO:$TAG" &&
+  # Imagen de la Lambda de pronóstico (M7): mismo código y commit.
+  FORECAST_REPO=$(aws cloudformation describe-stacks --stack-name f1-race-intelligence-dev \
+    --query "Stacks[0].Outputs[?OutputKey=='ForecastImageRepositoryUri'].OutputValue" --output text) &&
+  docker build --platform linux/amd64 \
+    --build-arg F1_GIT_COMMIT="$(git rev-parse HEAD)" \
+    --build-arg F1_GIT_DIRTY=false \
+    -f Dockerfile.forecast -t "$FORECAST_REPO:$TAG" . &&
+  docker push "$FORECAST_REPO:$TAG"
 fi
 ```
 
@@ -595,6 +837,38 @@ fi
 etiqueta corta solo nombra la imagen; el commit exacto queda en la imagen y
 en los reportes de M6. El digest que se pasa en `PipelineImageUri` es el que
 devuelve `docker push`.
+
+### PyArrow sin zstd (CVE-2026-124851)
+
+**Estado: definido en `Dockerfile` y `Dockerfile.forecast`; construido y probado
+solo en local. No se ha publicado en ECR ni desplegado.**
+
+CVE-2026-124851 (divulgación de memoria al descomprimir; zstd 1.5.1–1.5.7, corregido
+en 1.6.0) tenía dos copias en las imágenes y parchear una no elimina la otra:
+
+| Copia | Imagen batch (Debian trixie) | Imagen Lambda (Amazon Linux 2023) |
+|---|---|---|
+| `libzstd` del sistema | `libzstd1=1.5.7+dfsg-1+deb13u1` (DSA-6657-1), fijada y comprobada en el build | Sin paquete corregido: los repositorios de AL2023 no ofrecen nada posterior a 1.5.5. Se retira con `rpm --erase` (lo usan solo rpm/microdnf/libarchive) y el build falla si queda algún `libzstd*` |
+| zstd 1.5.7 enlazado estáticamente en `libarrow` | PyArrow 25.0.1 compilado sin zstd | PyArrow 25.0.1 compilado en su propia base AL2023 |
+
+Todos los wheels de PyPI de PyArrow (25.0.x y 26.0.1) incluyen ese zstd 1.5.7, así
+que cambiar de versión no lo arregla. Por eso `docker/build-pyarrow-without-zstd.sh`
+compila Arrow C++ 25.0.1 desde la versión oficial de Apache (SHA-256 fijado) con
+`ARROW_WITH_ZSTD=OFF`, y luego PyArrow contra él (`PYARROW_BUNDLE_ARROW_CPP=ON`).
+Las herramientas de compilación están fijadas en `requirements/arrow-build-lock.txt`.
+`PYARROW_WITH_ZSTD` no existe: la opción está solo en Arrow C++.
+
+- **Se conserva:** Parquet con SNAPPY (también gzip), `pandas.read_parquet(engine="pyarrow")`,
+  `requirements/runtime-lock.txt` sin cambios (las imágenes lo instalan salvo la línea
+  de `pyarrow`, y fallan si deja de fijar exactamente `pyarrow==25.0.1`).
+- **Se pierde a propósito:** los códecs zstd, lz4, brotli y bz2 de PyArrow. Un Parquet o
+  Feather comprimido con ellos se rechaza con `ArrowNotImplementedError`. El pipeline
+  escribe SNAPPY.
+- **Coste:** la primera compilación tarda unos 15 minutos (se recomiendan ≥ 8 GB de RAM)
+  y se reutiliza de la caché de capas mientras no cambien el script, el lock de
+  herramientas ni el digest de la base.
+- **Al subir PyArrow:** hay que actualizar a la vez la línea del lock, `ARROW_VERSION` y
+  `ARROW_SHA256` del script y las comprobaciones de los Dockerfiles; si no, el build falla.
 
 ## Alertas por correo (`AlertEmail`)
 
@@ -700,6 +974,122 @@ Activar el calendario (`AvailabilityScheduleState=ENABLED`) no forma parte de
 ningún ejemplo de este documento: es una decisión explícita y revisada, que se
 toma sustituyendo `DISABLED` en el despliegue correspondiente.
 
+## Modelo de carrera (M7): desplegar y mantener
+
+El modelo (`src/f1_race_intelligence/race_model/`, matemática en
+`docs/f1-model-math.md`) se despliega en dos piezas, cada una creada **solo cuando su
+imagen ya está en ECR** (parámetros vacíos ⇒ el stack no crea nada de M7 salvo el
+repositorio ECR del pronóstico, los roles y los log groups):
+
+| Pieza | Recurso | Se crea si | Qué hace |
+|---|---|---|---|
+| Entrenamiento / actualización | ECS Fargate (`RaceModelTaskDefinition`, imagen batch, `PipelineCluster`) + Step Functions `…-race-model` | `PipelineImageUri` no vacío | `{"action":"train"}`: `m7-train` → `m7-evaluate --promote`. `{"action":"update"}`: `m7-update` |
+| Pronóstico | Lambda imagen `…-race-forecast` (`Dockerfile.forecast`) | `ForecastImageUri` no vacío | `{"session_key":…, "lap":…}` o `{"mode":"live"}` → `forecasts/m7/…` |
+
+Datos en el lake (contrato, ver `storage/layout.py`):
+
+```
+models/m7/version=<v>/model.json        versión inmutable (JSON: parámetros + estado del filtro)
+models/m7/latest.json                   puntero a la versión promovida (lo único que leen los pronósticos)
+manifests/models/m7/*.json              reportes de train / evaluate / update
+forecasts/m7/year=<y>/session=<s>/lap=<k>.json   y latest.json por carrera
+```
+
+IAM: `…-race-model` lee `raw/` y escribe solo `models/m7/` y
+`manifests/models/m7/`; `…-race-forecast` lee `raw/` y `models/m7/` y escribe
+solo `forecasts/m7/`. Ninguno puede borrar.
+
+### Ciclo de vida
+
+1. **Datos.** M2 ahora también extrae `session_result` (etiqueta) y
+   `starting_grid` (prior de clasificación, pedido por `meeting_key`).
+2. **Entrenar** (mensual o a mano): ajusta nivel 1 en todas las carreras, el filtro
+   de temporada, eventos y baselines en las de entrenamiento, y escribe una versión
+   nueva. `m7-evaluate --promote` la puntúa en validación y **solo** mueve
+   `latest.json` si mejora el RPS medio del baseline `persist`; si no, la tarea sale
+   con código 1, la ejecución falla y llega una alerta, y `latest` no cambia.
+3. **Actualizar** (lunes tras cada GP): `m7-update` vuelve a correr el filtro con
+   los hiperparámetros congelados para que la próxima carrera use el último
+   resultado; promueve automáticamente (la versión padre ya estaba aprobada).
+4. **Pronosticar**: invocación bajo demanda o la regla `…-race-forecast-live`
+   (cada minuto; fuera de carrera responde `idle`).
+5. **Revertir**: escribir la versión anterior en `models/m7/latest.json`
+   (`aws s3 cp` de un `latest.json` con `{"version": "<v>"}`); las versiones nunca
+   se sobrescriben.
+
+### Publicar imágenes y desplegar
+
+Las dos imágenes (batch y pronóstico) se construyen y publican con el bloque
+protegido de "Para publicar la imagen batch en ECR": solo desde un árbol limpio
+y con el SHA completo del commit. Las tareas del modelo usan **la misma imagen
+batch** (`PipelineImageUri`), el mismo cluster, las mismas subredes y el mismo
+security group que M2-M6; la Lambda usa `ForecastImageUri`. Ambas van **por
+digest** (el que devuelve `docker push`), nunca por tag.
+
+```bash
+: "${ALERT_EMAIL:?Define ALERT_EMAIL con la dirección real del destinatario}"
+: "${PIPELINE_IMAGE:?Define PIPELINE_IMAGE=<repositorio>@sha256:<digest> de la imagen batch}"
+: "${FORECAST_IMAGE:?Define FORECAST_IMAGE=<repositorio>@sha256:<digest> de la imagen de pronóstico}"
+cd infra && sam build
+sam deploy --config-env dev --parameter-overrides \
+  ParameterKey=ProjectName,ParameterValue=f1-race-intelligence \
+  ParameterKey=Environment,ParameterValue=dev \
+  'ParameterKey=AvailabilitySchedule,ParameterValue="rate(15 minutes)"' \
+  ParameterKey=AvailabilityScheduleState,ParameterValue=DISABLED \
+  ParameterKey=PipelineIntervalHours,ParameterValue=24 \
+  ParameterKey=PipelineEnabled,ParameterValue=false \
+  ParameterKey=LogRetentionDays,ParameterValue=30 \
+  "ParameterKey=AlertEmail,ParameterValue=${ALERT_EMAIL}" \
+  "ParameterKey=PipelineImageUri,ParameterValue=${PIPELINE_IMAGE}" \
+  "ParameterKey=ForecastImageUri,ParameterValue=${FORECAST_IMAGE}" \
+  ParameterKey=ModelScheduleState,ParameterValue=DISABLED \
+  ParameterKey=LiveForecastScheduleState,ParameterValue=DISABLED
+```
+
+`PipelineEnabled=false` sigue apagando M2-M6: el modelo corre con su propia
+state machine, que solo arranca a mano o con sus calendarios (`DISABLED`). En
+PowerShell, el mismo despliegue sigue el patrón protegido de "Alertas por
+correo" añadiendo `PipelineImageUri`, `ForecastImageUri`, `ModelScheduleState`
+y `LiveForecastScheduleState`.
+
+Primera carga del modelo y pruebas (los datos `raw/` deben estar en el bucket):
+
+```bash
+out() { aws cloudformation describe-stacks --stack-name f1-race-intelligence-dev --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+SM=$(out RaceModelStateMachineArn)
+aws stepfunctions start-execution --state-machine-arn "$SM" --input '{"action": "train"}'
+FN=$(out ForecastFunctionName)
+aws lambda invoke --function-name "$FN" --cli-binary-format raw-in-base64-out \
+  --payload '{"session_key": 9998, "lap": 30}' forecast.json && cat forecast.json
+```
+
+Local, sin AWS (mismos comandos que ejecutan las tareas):
+
+```bash
+python -m f1_race_intelligence --stage m7-train,m7-evaluate --promote
+python -m f1_race_intelligence --stage m7-forecast --year 2025 --session-key 9998 --lap 30
+python -m f1_race_intelligence --stage m7-evaluate --split test --unseal-test   # una sola vez, informe final
+```
+
+### Riesgos del modelo en producción
+
+- **Datos en vivo.** Durante una sesión OpenF1 sirve datos en vivo solo a usuarios
+  autenticados; sin esa credencial el modo `live` falla o ve datos atrasados. Por
+  eso `LiveForecastScheduleState` es `DISABLED` y el cliente aún no envía token.
+- **Puerta de promoción.** Promueve contra `persist`. En la validación de
+  2025 el modelo supera claramente a `persist` y queda por delante de la
+  matriz de transición (`transition`) sin diferencia significativa (IC 95%
+  del ΔRPS que incluye 0); si se quiere exigir ambos, cambiar
+  `race_model.promote_requires_beating`.
+- **Test sellado.** Mientras `race_model.test_sealed` sea `true`, ni el entrenamiento, ni
+  `m7-update`, ni los pronósticos leen carreras de test. `--split test --unseal-test` es
+  la única entrada: no promueve, queda en `manifests/models/m7/test_ledger.json` y se
+  rechaza la segunda vez. Con el test sellado, `m7-update` salta esas carreras; pasar
+  `test_sealed: false` solo tras el informe final.
+- El reinicio reglamentario de 2026 deja el filtro sin historia útil: tras
+  `m7-update`, revisar `prior_check` en el reporte antes de confiar en las
+  primeras carreras.
+
 ## Eliminar
 
 `sam delete --stack-name f1-race-intelligence-dev` borra el stack pero
@@ -725,3 +1115,64 @@ que el reintento no choque con sus nombres fijos.
   chequeo daría 404 → `openf1_error`. Cambiarlo es editar
   `OPENF1_PROBE_PATH`.
 - El rol de datos da `ListBucket` sobre todo el bucket (ver arriba).
+
+## Pendientes abiertos (actualizado el 2026-11-22)
+
+Tres asuntos independientes entre sí. Ninguno se resuelve en este cambio.
+
+### 1. Aviso W3005 en `ForecastFunctionLogGroup`
+
+`sam validate --lint` sobre la plantilla de `master` (`800931b`) termina con
+código 1 por un único aviso, `W3005`: `ForecastFunctionLogGroup` figura en
+`DependsOn` de `ForecastFunction`, pero esa dependencia ya la impone el `Ref` de
+`LoggingConfig.LogGroup`. Lo introdujo el PR #22 (M7); la plantilla anterior
+pasaba el lint. No tiene efecto funcional, pero DEFINITION_OF_DONE exige que el
+lint pase, así que la plantilla de `master` no puede darse por validada con él.
+Pendiente: retirar ese `DependsOn` en un cambio aparte.
+
+### 2. Divergencia entre la plantilla desplegada y `master` (M7)
+
+- **Desplegado:** 44 recursos y 13 parámetros (la plantilla enviada al stack).
+- **`master`:** el PR #22 añade 19 recursos, 3 salidas y 5 parámetros
+  (`ModelTrainingSchedule`, `ModelUpdateSchedule`, `ModelScheduleState`,
+  `LiveForecastScheduleState`, `ForecastImageUri`).
+- **Con los parámetros actuales** (`PipelineImageUri` no vacío,
+  `ForecastImageUri` vacío), un despliegue de `master` crearía 14 de esos
+  recursos: 7 incondicionales (repositorio ECR del pronóstico, 3 log groups y
+  3 roles) y 7 por `HasPipelineImage` (task definition, rol y state machine del
+  modelo, rol de calendario, 2 reglas de calendario y una alarma). Los 5 de la
+  Lambda de pronóstico requieren `ForecastImageUri`. Las reglas de calendario del
+  modelo y del pronóstico se crean con estado `DISABLED` por defecto. Este
+  recuento sale de leer la plantilla y sus condiciones, **no de un change set**.
+- **Imagen:** desde el 2026-11-22 la desplegada es `800931b`
+  (`sha256:8e0f4dfa…ba47`), comunicada como construida desde el commit
+  `800931b5d8011fa94ac82e0cac90805adf5f100e` (dato reportado), que incluye el PR
+  #22. El código de ese commit contiene las etapas de M7 y los endpoints nuevos de
+  M2 descritos en «Modelo de carrera (M7)»; la **plantilla** desplegada sigue sin
+  los recursos de M7 y esa imagen no se ha ejecutado todavía. La imagen anterior
+  (`sha256:b4c0f501…5fdf`, de `3d3b4e6`) era anterior al PR #22.
+- **Mientras tanto:** los cambios a la state machine se aplican con change sets
+  mínimos sobre la plantilla desplegada, como los del 2026-11-21 y 2026-11-22; un `sam deploy`
+  directo desde `master` no debe usarse sin revisar antes su change set.
+  Alinear el stack con `master` (o no) es decisión del responsable humano.
+
+### 3. Sesiones reales 7953 y 9472: M3 en `FAIL` por `n_gear`
+
+| Sesión | M3 | Hallazgos | Evidencia |
+|---|---|---|---|
+| 2023 / meeting 1141 / **7953** | `FAIL` | 2 errores `values`: `n_gear` fuera de 0–8 en los pilotos 4 (32 registros) y 81 (31) | Fargate (2026-11-21): 113 reglas, informe `validated/year=2023/session=7953/validation_report_20261121T232645786678Z.json`; local con el código actual: 120 reglas |
+| 2024 / meeting 1229 / **9472** | `FAIL` | 1 error `values`: `n_gear` en el piloto 2 (54 registros); 1 aviso `missing_values`: `pit.stop_duration` nulo al 100 % | Local con el código actual: 120 reglas (no está en S3) |
+
+Los hallazgos de ambas sesiones coinciden con los del informe local del
+2026-09-09. Los valores fuera de rango son ráfagas de 8 a 13 segundos antes de la
+salida, con el coche parado (velocidad 0, rpm ≈ 4000) y marchas crecientes de 9
+a 75, en el 0,09–0,16 % de las filas de cada piloto afectado. M4 enmascara esas
+muestras (`n_gear <= MAX_GEAR`).
+
+Consecuencia: con M3 en `FAIL` no se registra procedencia, no se escribe
+`state.json` y la sesión no se completa, de modo que el plan la reincluye y
+`--require-complete-history` de M6 la ve incompleta. Ni las reglas de M3 ni el
+tratamiento de `n_gear` se han modificado. En AWS no se ha ejecutado M4 ni M5
+sobre estas sesiones (solo M2 y M3 sobre la 7953); en local, M4 y M5 sí corrieron
+el 2026-09-09 sobre las dos con M3 en `FAIL`, sin perder filas. Pendiente de
+decisión: si el glitch debe seguir siendo un error de M3.
