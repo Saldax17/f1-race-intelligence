@@ -185,7 +185,8 @@ def test_m3_warning_allows_provenance_and_completion(build_raw, raw_root, tmp_pa
 
 
 def test_m3_fail_never_registers_the_session_as_completed(build_raw, raw_root, tmp_path):
-    bad_gear = {d: [car_data_record(d, 10.0, n_gear=20), car_data_record(d, 20.0)] for d in DRIVERS}
+    # Gear 200 is beyond the hard maximum (128); 9-128 is only implausible and would not FAIL.
+    bad_gear = {d: [car_data_record(d, 10.0, n_gear=200), car_data_record(d, 20.0)] for d in DRIVERS}
     config = lake_with_raw(build_raw, raw_root, tmp_path, car_data=bad_gear)
 
     # M3 runs with --strict: FAIL fails the task, and M4/M5 refuse to run on it.

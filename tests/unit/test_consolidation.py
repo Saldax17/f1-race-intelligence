@@ -325,6 +325,21 @@ def test_stints_map_onto_laps_and_tyre_age_follows(build_raw, consolidation_sett
     assert row(frame, 1, 3).stint_number == 2
 
 
+def test_a_stint_that_covered_no_laps_does_not_take_lap_1(build_raw, consolidation_settings) -> None:
+    """OpenF1 reports a lap-1 red-flag tyre change as stint 1 = laps 1..0."""
+    build_raw(stints=[
+        stint_record(1, 1, 1, 0, compound="MEDIUM"),
+        stint_record(1, 2, 1, 3, compound="HARD", tyre_age_at_start=1),
+    ])
+
+    frame = consolidate(consolidation_settings())
+
+    for lap in (1, 2, 3):
+        assert row(frame, 1, lap).compound == "HARD"
+        assert row(frame, 1, lap).stint_number == 2
+    assert row(frame, 1, 1).tyre_age == 1
+
+
 def test_a_lap_beyond_the_last_stint_has_no_stint(build_raw, consolidation_settings) -> None:
     build_raw(stints=[stint_record(1, 1, 1, 2)])
 
@@ -384,6 +399,18 @@ def test_race_control_events_are_counted_per_lap_and_per_driver(build_raw, conso
     assert row(frame, 1, 2).rc_driver_events_in_lap == 1
     assert row(frame, 44, 2).rc_driver_events_in_lap == 0
     assert row(frame, 1, 1).rc_events_in_lap == 0
+
+
+def test_a_race_control_message_published_twice_counts_once(build_raw, consolidation_settings) -> None:
+    build_raw(race_control=[
+        race_control_record(2, driver_number=1, message="BLUE FLAG"),
+        race_control_record(2, driver_number=1, message="BLUE FLAG"),
+    ])
+
+    frame = consolidate(consolidation_settings())
+
+    assert row(frame, 1, 2).rc_events_in_lap == 1
+    assert row(frame, 1, 2).rc_driver_events_in_lap == 1
 
 
 # -- rows kept, rows lost -------------------------------------------------
