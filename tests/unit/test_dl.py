@@ -7,6 +7,7 @@ everywhere.
 
 import builtins
 import math
+from dataclasses import replace
 import os
 import re
 import subprocess
@@ -23,6 +24,7 @@ from f1_race_intelligence.modeling.dl import (
     PERMUTATION_COLLINEARITY_NOTE,
     FeatureImportanceEntry,
     FittedTabularMLP,
+    LapOffset,
     MLPConfig,
     MLPEpochMetrics,
     PermutationImportanceResult,
@@ -860,3 +862,128 @@ def test_log_mlp_pyfunc_model_rejects_blank_registered_name(mlflow_tracking, spl
     fitted = _train(splits, MLPConfig(hidden_dims=(4,), max_epochs=1))
     with mlflow.start_run(), pytest.raises(ValueError, match="registered_model_name"):
         log_mlp_pyfunc_model(fitted, example=splits["train"][0].head(3), registered_model_name=name)
+
+
+# --------------------------------------------------------------------------- #
+# Delta target, robust scaling, input clip and training-only lap filter
+# --------------------------------------------------------------------------- #
+
+LAP_FEATURES = ("lap_duration", "tyre_age")
+LAP = LapOffset("lap_duration", mean=95.0, scale=80.0)
+DELTA = MLPConfig(
+    hidden_dims=(16,), dropout=0.0, max_epochs=8, batch_size=32, target_mode="delta",
+    target_scaling="robust", input_clip=5.0, max_train_lap_seconds=300.0,
+)
+
+
+def _laps(rows: int, seed: int, red_flags: int = 0) -> Tuple[pd.DataFrame, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    lap = rng.choice([70.0, 90.0, 110.0], size=rows) + rng.normal(scale=0.3, size=rows)
+    age = rng.normal(size=rows)
+    target = lap + 0.2 * age + rng.normal(scale=0.1, size=rows)
+    target[:red_flags] = 2600.0
+    return pd.DataFrame({"lap_duration": (lap - LAP.mean) / LAP.scale, "tyre_age": age}), target
+
+
+def _fit_laps(config: MLPConfig = DELTA, **kwargs) -> FittedTabularMLP:
+    train_x, train_y = _laps(400, 1, red_flags=kwargs.pop("red_flags", 4))
+    val_x, val_y = _laps(100, 2)
+    return train_tabular_mlp(
+        train_x, train_y, val_x, val_y, feature_names=LAP_FEATURES, config=config,
+        lap_offset=kwargs.pop("lap_offset", LAP),
+    )
+
+
+def test_delta_mode_predicts_seconds_and_uses_a_robust_scale(torch) -> None:
+    fitted = _fit_laps()
+    test_x, test_y = _laps(200, 3)
+    current = test_x["lap_duration"].to_numpy() * LAP.scale + LAP.mean
+
+    assert fitted.y_std < 1.0
+    mae = np.mean(np.abs(fitted.predict(test_x) - test_y))
+    assert mae < np.mean(np.abs(current - test_y))
+    assert fitted.predict(test_x.to_numpy()) == pytest.approx(fitted.predict(test_x))
+
+
+def test_long_laps_are_dropped_from_training_rows_only(torch) -> None:
+    fitted = _fit_laps()
+    assert (fitted.train_rows, fitted.train_rows_dropped) == (396, 4)
+
+    kept = _fit_laps(replace(DELTA, max_train_lap_seconds=None))
+    assert (kept.train_rows, kept.train_rows_dropped) == (400, 0)
+
+    long_val = _laps(100, 2, red_flags=100)
+    train = _laps(400, 1)
+    scored = train_tabular_mlp(*train, *long_val, feature_names=LAP_FEATURES, config=DELTA, lap_offset=LAP)
+    assert scored.best_val_loss > 100, "long validation laps are still scored"
+
+
+def test_long_current_laps_are_dropped_too(torch) -> None:
+    train_x, train_y = _laps(400, 1)
+    train_x.loc[:9, "lap_duration"] = (2600.0 - LAP.mean) / LAP.scale
+    fitted = train_tabular_mlp(
+        train_x, train_y, *_laps(100, 2), feature_names=LAP_FEATURES, config=DELTA, lap_offset=LAP
+    )
+    assert fitted.train_rows_dropped == 10
+
+
+def test_the_clip_bounds_the_network_inputs_but_not_the_current_lap(torch) -> None:
+    fitted = _fit_laps()
+    row = pd.DataFrame({"lap_duration": [10.0, 20.0], "tyre_age": [0.0, 0.0]})
+    first, second = fitted.predict(row)
+    assert second - first == pytest.approx(10.0 * LAP.scale, rel=1e-5)
+
+
+def test_delta_mode_needs_a_known_lap_column(torch) -> None:
+    with pytest.raises(ValueError, match="needs a lap_offset"):
+        _fit_laps(lap_offset=None)
+    with pytest.raises(ValueError, match="not one of feature_names"):
+        _fit_laps(lap_offset=LapOffset("missing"))
+
+
+def test_robust_scaling_falls_back_to_std_when_the_mad_is_zero(torch) -> None:
+    train_x, _ = _laps(100, 1)
+    target = np.full(100, 90.0)
+    target[:10] = 95.0
+    config = replace(DELTA, target_mode="absolute")
+    fitted = train_tabular_mlp(train_x, target, train_x, target, feature_names=LAP_FEATURES, config=config)
+    assert fitted.y_std == pytest.approx(np.std(target))
+
+
+def test_delta_checkpoint_round_trips_through_pyfunc(torch, tmp_path) -> None:
+    fitted = _fit_laps()
+    path = save_mlp_checkpoint(fitted, tmp_path / "model.pt")
+    test_x, _ = _laps(20, 3)
+
+    class Context:
+        artifacts = {"checkpoint": str(path)}
+
+    model = TabularMLPPyfuncModel()
+    model.load_context(Context())
+    assert model.predict(Context(), test_x) == pytest.approx(fitted.predict(test_x))
+
+
+def test_version_1_checkpoints_still_load_as_absolute_models(torch, splits, tmp_path) -> None:
+    fitted = _train(splits)
+    path = save_mlp_checkpoint(fitted, tmp_path / "model.pt")
+    payload = torch.load(path, weights_only=True)
+    payload["format_version"] = 1
+    del payload["input_clip"], payload["lap_offset"]
+    torch.save(payload, path)
+
+    class Context:
+        artifacts = {"checkpoint": str(path)}
+
+    model = TabularMLPPyfuncModel()
+    model.load_context(Context())
+    test_x = splits["test"][0]
+    assert np.array_equal(model.predict(Context(), test_x), fitted.predict(test_x))
+
+
+@pytest.mark.parametrize(
+    "override",
+    [{"target_mode": "ratio"}, {"target_scaling": "minmax"}, {"input_clip": 0.0}, {"max_train_lap_seconds": -1.0}],
+)
+def test_invalid_target_settings_are_rejected(torch, splits, override) -> None:
+    with pytest.raises(ValueError):
+        _train(splits, replace(FAST, **override))

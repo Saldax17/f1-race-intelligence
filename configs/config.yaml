@@ -227,6 +227,14 @@ training:
     loss: "huber"
     # Standardize training target using finite train targets only; inverted inside the model.
     scale_target: true
+    # absolute: predict next_lap_time. delta: predict its change from the current lap.
+    target_mode: "delta"
+    # robust: median and MAD. standard: mean and std, which red-flag laps inflate to ~79 s.
+    target_scaling: "robust"
+    # Bound on the standardised inputs of the network (null = none).
+    input_clip: 5.0
+    # Training rows only: drop laps longer than this, such as red flags (null = none).
+    max_train_lap_seconds: 300.0
     # none | reduce_on_plateau
     lr_scheduler: "reduce_on_plateau"
     lr_scheduler_factor: 0.5

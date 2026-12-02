@@ -221,7 +221,7 @@ def test_m7_mlp_registers_a_pyfunc_with_ordered_signature_and_m6_hashes(mlp_runs
     assert report["registered_model"]["uri"] == result.model_uri
     assert report["registered_model"]["recovery_check"] == "passed"
     assert report["config"] == json.loads(_download(result.run_id, "training_config.json").read_text(encoding="utf-8"))
-    assert set(report["metrics"]["test"]) == {"mlp", "linear_regression", "reference_mean"}
+    assert set(report["metrics"]["test"]) == {"mlp", "linear_regression", "reference_mean", "persistence"}
 
 
 def test_m7_mlp_model_directory_has_no_symlinks_and_package_safe_names(mlp_runs) -> None:
