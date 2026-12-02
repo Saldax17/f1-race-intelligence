@@ -270,12 +270,13 @@ CAR_DATA = EndpointSpec(
         "n_gear": FieldSpec(
             types=(int,),
             minimum=0,
-            maximum=49,
+            maximum=128,
             plausible=(0.0, 8.0),
             note=(
-                "F1 gearboxes have 8 forward ratios, but a few dozen samples per session read 9-49 "
-                "(2023-2025 races). They are telemetry glitches: M4 drops them per sample (MAX_GEAR), "
-                "so they are reported as implausible rather than blocking the session."
+                "Documented as 0-8. In 54 driver files (2023-2025 races) it ramps up and back down "
+                "in bursts that start with the car at 20 km/h or less, saturating at 128: not a gear and "
+                "not a documented code. M4 drops those samples (MAX_GEAR), so they are reported as "
+                "implausible rather than blocking the session."
             ),
         ),
         "throttle": FieldSpec(

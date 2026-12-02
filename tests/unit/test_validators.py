@@ -219,11 +219,18 @@ def test_a_stint_that_covered_no_laps_is_info() -> None:
     assert findings[0].details["examples"] == [{"lap_start": 1, "lap_end": 0}]
 
 
-def test_a_glitched_gear_is_a_warning_not_an_error() -> None:
-    findings = run_rule(validators.RULE_VALUES, context_for("car_data", [car_data_record(1, 1, n_gear=14)]))
+@pytest.mark.parametrize("gear", [9, 49, 128])
+def test_a_glitched_gear_is_a_warning_not_an_error(gear: int) -> None:
+    findings = run_rule(validators.RULE_VALUES, context_for("car_data", [car_data_record(1, 1, n_gear=gear)]))
 
     assert severities(findings) == [Severity.WARNING]
     assert findings[0].details["field"] == "n_gear"
+
+
+def test_a_gear_beyond_the_hard_maximum_is_an_error() -> None:
+    findings = run_rule(validators.RULE_VALUES, context_for("car_data", [car_data_record(1, 1, n_gear=129)]))
+
+    assert Severity.ERROR in severities(findings)
 
 
 def test_mexico_city_air_pressure_is_valid() -> None:
