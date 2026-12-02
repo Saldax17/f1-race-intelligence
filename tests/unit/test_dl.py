@@ -371,7 +371,7 @@ def test_module_imports_without_torch_or_mlflow() -> None:
         "sys.modules['mlflow'] = None\n"
         "import numpy as np, pandas as pd\n"
         "import f1_race_intelligence.modeling.dl as dl\n"
-        "assert sorted(dl.__all__) == sorted(['MLPConfig', 'MLPEpochMetrics', 'FittedTabularMLP',\n"
+        "assert sorted(dl.__all__) == sorted(['LapOffset', 'MLPConfig', 'MLPEpochMetrics', 'FittedTabularMLP',\n"
         "    'TabularMLPPyfuncModel', 'train_tabular_mlp', 'save_mlp_checkpoint',\n"
         "    'load_mlp_checkpoint', 'log_mlp_pyfunc_model', 'PERMUTATION_COLLINEARITY_NOTE',\n"
         "    'FeatureImportanceEntry', 'PermutationImportanceResult',\n"

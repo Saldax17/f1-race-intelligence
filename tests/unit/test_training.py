@@ -189,6 +189,8 @@ FAST_MLP = {
     "batch_size": 4,
     "max_epochs": 6,
     "early_stopping_patience": 3,
+    "target_mode": "absolute",  # its scaling statistics are checked against the raw train targets
+    "target_scaling": "standard",
 }
 MODEL_FAMILIES = {"mlp", "linear_regression", "reference_mean", "persistence"}
 
