@@ -231,6 +231,9 @@ training:
     target_mode: "delta"
     # robust: median and MAD. standard: mean and std, which red-flag laps inflate to ~79 s.
     target_scaling: "robust"
+    # relative: lap times relative to the current lap, without driver, team, weather or
+    # missing-value columns, which the network memorises per session. encoded: every M6 column.
+    feature_mode: "relative"
     # Bound on the standardised inputs of the network (null = none).
     input_clip: 5.0
     # Training rows only: drop laps longer than this, such as red flags (null = none).

@@ -25,6 +25,7 @@ from f1_race_intelligence.modeling.dl import (
     FeatureImportanceEntry,
     FittedTabularMLP,
     LapOffset,
+    RelativeFeatures,
     MLPConfig,
     MLPEpochMetrics,
     PermutationImportanceResult,
@@ -371,7 +372,8 @@ def test_module_imports_without_torch_or_mlflow() -> None:
         "sys.modules['mlflow'] = None\n"
         "import numpy as np, pandas as pd\n"
         "import f1_race_intelligence.modeling.dl as dl\n"
-        "assert sorted(dl.__all__) == sorted(['LapOffset', 'MLPConfig', 'MLPEpochMetrics', 'FittedTabularMLP',\n"
+        "assert sorted(dl.__all__) == sorted(['LapOffset', 'RelativeFeatures', 'RELATIVE_TIME_FEATURES',\n"
+        "    'MLPConfig', 'MLPEpochMetrics', 'FittedTabularMLP',\n"
         "    'TabularMLPPyfuncModel', 'train_tabular_mlp', 'save_mlp_checkpoint',\n"
         "    'load_mlp_checkpoint', 'log_mlp_pyfunc_model', 'PERMUTATION_COLLINEARITY_NOTE',\n"
         "    'FeatureImportanceEntry', 'PermutationImportanceResult',\n"
@@ -968,7 +970,7 @@ def test_version_1_checkpoints_still_load_as_absolute_models(torch, splits, tmp_
     path = save_mlp_checkpoint(fitted, tmp_path / "model.pt")
     payload = torch.load(path, weights_only=True)
     payload["format_version"] = 1
-    del payload["input_clip"], payload["lap_offset"]
+    del payload["input_clip"], payload["lap_offset"], payload["relative_features"]
     torch.save(payload, path)
 
     class Context:
@@ -980,9 +982,124 @@ def test_version_1_checkpoints_still_load_as_absolute_models(torch, splits, tmp_
     assert np.array_equal(model.predict(Context(), test_x), fitted.predict(test_x))
 
 
+# --------------------------------------------------------------------------- #
+# Circuit-relative features
+# --------------------------------------------------------------------------- #
+
+REL_FEATURES = (
+    "lap_duration", "duration_sector_1", "lap_time_prev_1", "lap_time_delta_1", "tyre_age", "pressure",
+    "missingindicator_lap_time_prev_1", "driver_acronym_VER", "team_name_Ferrari",
+)
+REL_SCALING = {
+    "lap_duration": (95.0, 80.0), "duration_sector_1": (30.0, 10.0), "lap_time_prev_1": (96.0, 40.0),
+    "lap_time_delta_1": (0.0, 2.0),
+}
+RELATIVE = replace(DELTA, feature_mode="relative")
+
+
+def _relative_rows(lap, sector, prev, delta, *, missing_prev=False, others=0.0) -> np.ndarray:
+    raw = {"lap_duration": lap, "duration_sector_1": sector, "lap_time_prev_1": prev, "lap_time_delta_1": delta}
+    row = [(raw[n] - REL_SCALING[n][0]) / REL_SCALING[n][1] for n in REL_FEATURES[:4]]
+    return np.array([row + [0.5, others, 3.0 if missing_prev else -0.3, others, others]])
+
+
+def _relative() -> RelativeFeatures:
+    train = np.vstack([_relative_rows(90.0, 30.0 + step, 90.0, 0.0) for step in (-3.0, 0.0, 3.0)])
+    return RelativeFeatures.fit(train, REL_FEATURES, LAP, REL_SCALING)
+
+
+def test_relative_features_drop_identifying_columns_and_keep_the_rest() -> None:
+    assert _relative().output_names(REL_FEATURES) == (
+        "tyre_age", "relative_duration_sector_1", "relative_lap_time_prev_1", "relative_lap_time_delta_1",
+    )
+
+
+def test_relative_features_are_the_same_on_a_longer_circuit() -> None:
+    relative = _relative()
+    short = relative.transform(_relative_rows(80.0, 28.0, 82.0, -2.0), REL_FEATURES)
+    long = relative.transform(_relative_rows(160.0, 56.0, 164.0, -4.0, others=9.0), REL_FEATURES)
+    assert short == pytest.approx(long, abs=1e-4)
+    assert short[0, 2] == pytest.approx(-2.0 / 80.0 * 50.0, abs=1e-4)
+
+
+def test_relative_features_ignore_an_imputed_lap_time() -> None:
+    row = _relative().transform(_relative_rows(80.0, 28.0, 96.0, -2.0, missing_prev=True), REL_FEATURES)
+    assert row[0, 2] == 0.0
+
+
+def test_relative_sector_shares_come_from_the_given_rows_only() -> None:
+    center, spread = _relative().sector_shares["duration_sector_1"]
+    assert center == pytest.approx(30.0 / 90.0)
+    assert spread == pytest.approx(3.0 / 90.0)
+
+
+def _fit_relative() -> Tuple[FittedTabularMLP, pd.DataFrame]:
+    rng = np.random.default_rng(5)
+    rows = [
+        _relative_rows(lap, lap / 3, lap + step, -step, others=float(rng.normal()))
+        for lap, step in zip(rng.choice([70.0, 90.0, 110.0], 300), rng.normal(size=300))
+    ]
+    frame = pd.DataFrame(np.vstack(rows), columns=list(REL_FEATURES))
+    target = frame["lap_duration"].to_numpy() * 80.0 + 95.0 - frame["lap_time_delta_1"].to_numpy()
+    fitted = train_tabular_mlp(
+        frame[:200], target[:200], frame[200:], target[200:], feature_names=REL_FEATURES, config=RELATIVE,
+        lap_offset=LAP, feature_scaling=REL_SCALING,
+    )
+    return fitted, frame[200:].reset_index(drop=True)
+
+
+def test_relative_model_takes_the_encoded_matrix_and_ignores_identity(torch) -> None:
+    fitted, frame = _fit_relative()
+    other = frame.assign(pressure=4.0, driver_acronym_VER=1.0, team_name_Ferrari=1.0)
+    assert np.array_equal(fitted.predict(frame), fitted.predict(other))
+
+
+def test_relative_checkpoint_round_trips_through_pyfunc(torch, tmp_path) -> None:
+    fitted, frame = _fit_relative()
+    path = save_mlp_checkpoint(fitted, tmp_path / "model.pt")
+
+    class Context:
+        artifacts = {"checkpoint": str(path)}
+
+    model = TabularMLPPyfuncModel()
+    model.load_context(Context())
+    expected = fitted.predict(frame)
+    fitted._network = None
+    assert np.array_equal(model.predict(Context(), frame), expected)
+    assert np.array_equal(fitted.predict(frame), expected)
+
+
+def test_version_2_checkpoints_still_load_as_encoded_models(torch, tmp_path) -> None:
+    fitted = _fit_laps()
+    path = save_mlp_checkpoint(fitted, tmp_path / "model.pt")
+    payload = torch.load(path, weights_only=True)
+    payload["format_version"] = 2
+    del payload["relative_features"]
+    torch.save(payload, path)
+
+    class Context:
+        artifacts = {"checkpoint": str(path)}
+
+    model = TabularMLPPyfuncModel()
+    model.load_context(Context())
+    test_x, _ = _laps(20, 3)
+    assert np.array_equal(model.predict(Context(), test_x), fitted.predict(test_x))
+
+
+def test_relative_mode_needs_the_lap_column_and_its_scaling(torch) -> None:
+    with pytest.raises(ValueError, match="needs a lap_offset"):
+        _fit_laps(replace(RELATIVE, target_mode="absolute"), lap_offset=None)
+    frame = pd.DataFrame(np.vstack([_relative_rows(90.0, 30.0, 90.0, 0.0)] * 20), columns=list(REL_FEATURES))
+    with pytest.raises(ValueError, match="need the scaling"):
+        train_tabular_mlp(
+            frame, np.full(20, 90.0), frame, np.full(20, 90.0), feature_names=REL_FEATURES, config=RELATIVE,
+            lap_offset=LAP,
+        )
+
+
 @pytest.mark.parametrize(
     "override",
-    [{"target_mode": "ratio"}, {"target_scaling": "minmax"}, {"input_clip": 0.0}, {"max_train_lap_seconds": -1.0}],
+    [{"feature_mode": "other"}, {"target_mode": "ratio"}, {"target_scaling": "minmax"}, {"input_clip": 0.0}, {"max_train_lap_seconds": -1.0}],
 )
 def test_invalid_target_settings_are_rejected(torch, splits, override) -> None:
     with pytest.raises(ValueError):

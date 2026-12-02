@@ -70,8 +70,8 @@ class TrainingResult:
         }
 
 
-def current_lap_scaling(preprocessor_path: Path) -> Optional[Tuple[float, float]]:
-    """``(mean, scale)`` M6 standardised the current lap time with; ``None`` if it is not a feature.
+def numeric_scaling(preprocessor_path: Path) -> Dict[str, Tuple[float, float]]:
+    """``(mean, scale)`` M6 standardised every numeric column with; ``(0, 1)`` when it did not scale.
 
     ``preprocessor_path`` must come from an M6 report whose hashes were verified.
     """
@@ -84,14 +84,14 @@ def current_lap_scaling(preprocessor_path: Path) -> Optional[Tuple[float, float]
         if name != NUMERIC_BLOCK or not hasattr(transformer, "named_steps"):
             continue
         names = list(transformer.named_steps["impute"].get_feature_names_out(list(columns)))
-        if CURRENT_LAP_FEATURE not in names:
-            return None
         scaler = transformer.named_steps.get("scale")
         if scaler is None:
-            return 0.0, 1.0
-        position = names.index(CURRENT_LAP_FEATURE)
-        return float(scaler.mean_[position]), float(scaler.scale_[position])
-    return None
+            return {str(column): (0.0, 1.0) for column in names}
+        return {
+            str(column): (float(mean), float(scale))
+            for column, mean, scale in zip(names, scaler.mean_, scaler.scale_)
+        }
+    return {}
 
 
 def regression_metrics(y_true: Any, y_pred: Any) -> Dict[str, Any]:
@@ -229,11 +229,12 @@ class TrainingRunner:
         train_mask = np.isfinite(train_y)
         if not np.any(train_mask):
             raise ValueError("M6 train split contains no finite targets")
-        lap_scaling = (
-            current_lap_scaling(artifacts[(None, PREPROCESSOR_ARTIFACT)])
+        scaling = (
+            numeric_scaling(artifacts[(None, PREPROCESSOR_ARTIFACT)])
             if CURRENT_LAP_FEATURE in feature_names
-            else None
+            else {}
         )
+        lap_scaling = scaling.get(CURRENT_LAP_FEATURE)
         train_x = train_x.loc[train_mask].reset_index(drop=True)
         train_y = train_y[train_mask]
 
@@ -273,6 +274,7 @@ class TrainingRunner:
                 scale_target=mlp_settings.scale_target,
                 target_mode=mlp_settings.target_mode,
                 target_scaling=mlp_settings.target_scaling,
+                feature_mode=mlp_settings.feature_mode,
                 input_clip=mlp_settings.input_clip,
                 max_train_lap_seconds=mlp_settings.max_train_lap_seconds,
                 random_seed=seed,
@@ -290,6 +292,7 @@ class TrainingRunner:
                 feature_names=feature_names,
                 config=mlp_config,
                 lap_offset=None if lap_scaling is None else LapOffset(CURRENT_LAP_FEATURE, *lap_scaling),
+                feature_scaling=scaling,
             )
             log_mlp_pyfunc_model = _log_mlp_pyfunc_model
             diagnose_generalization_fn = _diagnose_generalization
@@ -389,6 +392,7 @@ class TrainingRunner:
                 "scale_target": fitted_mlp.config.scale_target,
                 "target_mode": fitted_mlp.config.target_mode,
                 "target_scaling": fitted_mlp.config.target_scaling,
+                "feature_mode": fitted_mlp.config.feature_mode,
                 "input_clip": fitted_mlp.config.input_clip,
                 "max_train_lap_seconds": fitted_mlp.config.max_train_lap_seconds,
                 "random_seed": fitted_mlp.config.random_seed,
@@ -451,6 +455,7 @@ class TrainingRunner:
                         "mlp_scale_target": fitted_mlp.config.scale_target,
                         "mlp_target_mode": fitted_mlp.config.target_mode,
                         "mlp_target_scaling": fitted_mlp.config.target_scaling,
+                        "mlp_feature_mode": fitted_mlp.config.feature_mode,
                         "mlp_input_clip": fitted_mlp.config.input_clip,
                         "mlp_max_train_lap_seconds": fitted_mlp.config.max_train_lap_seconds,
                         "mlp_train_rows": fitted_mlp.train_rows,

@@ -347,6 +347,7 @@ class MLPSettings(BaseModel):
     scale_target: bool = True
     target_mode: Literal["absolute", "delta"] = "delta"
     target_scaling: Literal["standard", "robust"] = "robust"
+    feature_mode: Literal["encoded", "relative"] = "relative"
     input_clip: Optional[float] = Field(default=5.0, gt=0.0, allow_inf_nan=False)
     max_train_lap_seconds: Optional[float] = Field(default=300.0, gt=0.0, allow_inf_nan=False)
     lr_scheduler: Literal["none", "reduce_on_plateau"] = "reduce_on_plateau"
